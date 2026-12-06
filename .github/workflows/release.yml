@@ -249,12 +249,11 @@ jobs:
           path: dist/
           merge-multiple: true
       - name: Create GitHub release
-        run: gh release create "$TAG" --target "$RELEASE_SHA" --title "$TAG" --generate-notes dist/*
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_SHA: ${{ github.sha }}
+        uses: tsilva/.github/.github/actions/publish-github-package-release@59d5769b469fa2b1cdcd463e7484c0215f959dc6
+        with:
+          tag: ${{ needs.build.outputs.tag }}
+          asset-directory: dist
+
 
   attach-macos:
     needs: [macos-app]
