@@ -103,7 +103,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: tsilva/.github/.github/actions/release-secret-scan@c6e7bfcfcea08a9ccb5612c09796e227109a5150
+      - uses: tsilva/.github/.github/actions/release-secret-scan@68c58730521d6e816c62926c3c0d77616f60cb70
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
