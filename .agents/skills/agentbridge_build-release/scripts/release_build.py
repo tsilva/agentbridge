@@ -420,7 +420,7 @@ def preflight(args: argparse.Namespace) -> None:
             "check",
             "agentbridge",
             "tests",
-            ".codex/skills/build-release/scripts/release_build.py",
+            ".agents/skills/agentbridge_build-release/scripts/release_build.py",
         ]
     )
     macos_result = preflight_macos_app(version)

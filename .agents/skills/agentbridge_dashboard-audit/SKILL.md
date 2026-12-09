@@ -1,6 +1,6 @@
 ---
-name: agentbridge-dashboard-audit
-description: "Audit the active local AgentBridge dashboard in the Codex in-app Browser, reproduce chat and Monitor bugs, implement requested fixes, and verify the running installation. Use for hands-on dashboard testing, repeated bug-finding and fixing, or local reinstall/restart/retest requests. Publishing releases belongs to build-release."
+name: agentbridge_dashboard-audit
+description: "Audit the active local AgentBridge dashboard through the configured agent browser, reproduce chat and Monitor bugs, implement requested fixes, and verify the running installation. Use for hands-on dashboard testing, repeated bug-finding and fixing, or local reinstall/restart/retest requests. Publishing releases belongs to agentbridge_build-release."
 ---
 
 # AgentBridge Dashboard Audit
@@ -29,7 +29,8 @@ that the installed dashboard serves those changes.
 
 Use the bundled Browser skill/runtime and the persistent Node REPL. Locate the
 installed bundle rather than hardcoding a cache version. Follow its documented
-`browser-client.mjs` bootstrap and select `agent.browsers.get("iab")`. Read the
+`browser-client.mjs` bootstrap and select `agent.browsers.get("brave")` under the
+global Browser Use and Testing policy, honoring explicit user overrides. Read the
 returned browser documentation before using its APIs. If the bundle's skill
 directory is empty, check its runtime and documentation before concluding that
 browser testing is unavailable.

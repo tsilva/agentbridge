@@ -1,18 +1,18 @@
 ---
-name: build-release
-description: Build, publish, and verify AgentBridge releases. Use when the user invokes /build-release or asks to cut, launch, tag, publish, monitor, or verify the agentbridge-cli PyPI package or macOS app.
+name: agentbridge_build-release
+description: Build, publish, and verify AgentBridge releases. Use when the user invokes /agentbridge_build-release or asks to cut, launch, tag, publish, monitor, or verify the agentbridge-cli PyPI package or macOS app.
 ---
 
 # Build Release
 
-Read and apply the shared `$release-workflow` skill at
-`/Users/tsilva/.codex/skills/release-workflow/SKILL.md` before execution.
-It owns common preflight, publication safeguards, `$push` integration,
+Read and apply the shared `$private-skills_release-workflow` skill at
+`/Users/tsilva/.agents/skills/private-skills/private-skills_release-workflow/SKILL.md` before execution.
+It owns common preflight, publication safeguards, `$private-skills_push` integration,
 workflow monitoring, verification, and reporting. The rules below are this
 project's adapter; they retain its invocation default and required gates.
 If the shared skill is unavailable, stop and report the missing dependency.
 
-A bare `$build-release` or `/build-release` invocation requests the full
+A bare `$agentbridge_build-release` or `/agentbridge_build-release` invocation requests the full
 publication flow below. Normal publication and validation build exclusively in
 GitHub Actions. The operator needs Python 3.11+, Git, `gh`, and `uv` only for
 version/lockfile preparation; no local Swift, Xcode, or application build is required.
@@ -46,7 +46,7 @@ require Apple Developer credentials or repository secrets.
 2. Select the release version from the repository root:
 
 ```bash
-python3 .codex/skills/build-release/scripts/release_build.py next-version
+python3 .agents/skills/agentbridge_build-release/scripts/release_build.py next-version
 ```
 
 Update only `[project].version` in `pyproject.toml` with `apply_patch`, then
@@ -59,7 +59,7 @@ uv lock
 3. Check metadata and patch formatting without compiling locally:
 
 ```bash
-python3 .codex/skills/build-release/scripts/release_build.py ci-metadata --require-unused
+python3 .agents/skills/agentbridge_build-release/scripts/release_build.py ci-metadata --require-unused
 git diff --check
 ```
 
@@ -69,7 +69,7 @@ installation, and the arm64 app/DMG signature, embedded runtime, and checksum.
 Both package and macOS gates must pass before PyPI or GitHub publication.
 Stop at the exact failed gate.
 
-4. Review and publish the release commit using the shared `$push` procedure:
+4. Review and publish the release commit using the shared `$private-skills_push` procedure:
 
 ```bash
 git diff --check
@@ -90,7 +90,7 @@ is explicitly true.
 6. Verify exact-version PyPI files and GitHub assets:
 
 ```bash
-python3 .codex/skills/build-release/scripts/release_build.py wait-pypi --version <version>
+python3 .agents/skills/agentbridge_build-release/scripts/release_build.py wait-pypi --version <version>
 ```
 
 Require `AgentBridge-<version>-macos-arm64.dmg` and its `.sha256` file on the
@@ -103,7 +103,7 @@ verify their checksums. Do not infer publication from a successful validation ru
 Validate committed `origin/main` in Actions without a version bump or local build:
 
 ```bash
-python3 .codex/skills/build-release/scripts/release_build.py validate
+python3 .agents/skills/agentbridge_build-release/scripts/release_build.py validate
 ```
 
 This may run with a dirty local worktree: only committed remote source is tested.
@@ -116,11 +116,11 @@ release was published.
 For an explicitly requested local build, use the retained macOS-only helper:
 
 ```bash
-python3 .codex/skills/build-release/scripts/release_build.py preflight --version <unused-version>
+python3 .agents/skills/agentbridge_build-release/scripts/release_build.py preflight --version <unused-version>
 ```
 
 This local preflight builds and tests locally and requires an unused version;
-never run it as part of normal `$build-release` publication or Actions validation.
+never run it as part of normal `$agentbridge_build-release` publication or Actions validation.
 
 ## Missing macOS assets
 
