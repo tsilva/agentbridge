@@ -5,6 +5,8 @@ import json
 import logging
 import re
 import time
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -13,9 +15,10 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from .config import default_chat_model, session_log_dir
 from .models import available_models
+from .tracing import RequestTrace
 
 logger = logging.getLogger(__name__)
-_REQUEST_ID_PATTERN = re.compile(r"chatcmpl-[a-f0-9]{8,32}")
+_REQUEST_ID_PATTERN = re.compile(r"(?:chatcmpl-[a-f0-9]{8,32}|agentrun-[a-f0-9]{32})")
 
 
 # ---------------------------------------------------------------------------
@@ -31,6 +34,7 @@ class _ActiveRequest:
         "start_time",
         "messages",
         "buffered_text",
+        "trace",
         "_subscribers",
     )
 
@@ -39,12 +43,14 @@ class _ActiveRequest:
         request_id: str,
         model: str,
         messages: list[dict] | None = None,
+        trace: RequestTrace | None = None,
     ):
         self.request_id = request_id
         self.model = model
         self.start_time = time.monotonic()
         self.messages = messages or []
         self.buffered_text = ""
+        self.trace = trace
         self._subscribers: list[asyncio.Queue] = []
 
     def to_dict(self) -> dict:
@@ -54,6 +60,9 @@ class _ActiveRequest:
             "elapsed_s": round(time.monotonic() - self.start_time, 2),
             "messages": self.messages,
             "buffered_text": self.buffered_text,
+            "timeline": self.trace.snapshot() if self.trace else None,
+            "stream": self.trace.stream if self.trace else True,
+            "has_log": not self.trace or self.trace.operation == "chat",
         }
 
 
@@ -62,6 +71,7 @@ class DashboardState:
 
     def __init__(self):
         self._active: dict[str, _ActiveRequest] = {}
+        self.recent_runs: deque[dict] = deque(maxlen=20)
         self._change_event = asyncio.Event()
         self._pool_change_event = asyncio.Event()
 
@@ -94,13 +104,34 @@ class DashboardState:
         request_id: str,
         model: str,
         messages: list[dict] | None = None,
+        trace: RequestTrace | None = None,
     ) -> None:
         self._active[request_id] = _ActiveRequest(
             request_id,
             model,
             messages=messages,
+            trace=trace,
         )
         self._notify()
+
+    def retain_run(self, trace: RequestTrace, model: str) -> None:
+        """Keep a bounded, metadata-only Monitor history for ephemeral agent runs."""
+        self.recent_runs.appendleft({
+            "request_id": trace.request_id,
+            "model": model,
+            "timestamp": datetime.fromtimestamp(trace.started_at / 1e9, timezone.utc).isoformat(
+                timespec="milliseconds"
+            ),
+            "duration_ms": (trace.end or 0) // 1_000_000,
+            "error": {
+                "failed": "Agent run failed",
+                "timeout": "Agent run timed out",
+                "cancelled": "Agent run cancelled",
+            }.get(trace.outcome),
+            "is_active": False,
+            "has_log": False,
+            "timeline": trace.snapshot(),
+        })
 
     def chunk_received(self, request_id: str, text: str) -> None:
         req = self._active.get(request_id)
@@ -374,6 +405,8 @@ def create_dashboard_router(
                 log["input_tokens"] = usage_data.get("input_tokens")
                 log["output_tokens"] = usage_data.get("output_tokens")
 
+        completed.extend(state.recent_runs)
+        completed.sort(key=lambda request: request.get("timestamp") or "", reverse=True)
         merged = active + completed
         return merged[:limit]
 
@@ -424,11 +457,18 @@ def create_dashboard_router(
                 "error": None,
                 "exception_type": None,
                 "is_active": True,
+                "stream": active["stream"],
+                "has_log": active["has_log"],
+                "timeline": active["timeline"],
                 "buffered_text": active.get("buffered_text", ""),
                 "messages": active.get("messages", []),
                 "response": None,
                 "attachments": [],
             }
+
+        for run in state.recent_runs:
+            if run["request_id"] == request_id:
+                return run
 
         # Fall back to log file
         log_dir = session_log_dir()
@@ -449,6 +489,7 @@ def create_dashboard_router(
             "error": parsed.get("error"),
             "exception_type": parsed.get("exception_type"),
             "is_active": False,
+            "timeline": parsed.get("timeline"),
             "buffered_text": "",
             "messages": parsed.get("messages", []),
             "response": parsed.get("response"),

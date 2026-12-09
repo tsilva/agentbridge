@@ -148,13 +148,13 @@ class TestOpenRouterModels:
         monkeypatch.delenv("OPENROUTER_DEFAULT_MODEL", raising=False)
         result = resolve_model_request("openrouter/default")
         assert result.provider == "openrouter"
-        assert result.model == "deepseek/deepseek-v4.1-flash"
+        assert result.model == "deepseek/deepseek-v4.1-flash-1017"
 
     def test_openrouter_default_respects_user_setting(self, monkeypatch):
         monkeypatch.setenv("OPENROUTER_DEFAULT_MODEL", "openai/gpt-4o-mini")
         assert resolve_model_request("openrouter/default").model == "openai/gpt-4o-mini"
-        assert resolve_model_request("openrouter/deepseek/deepseek-v4.1-flash").model == (
-            "deepseek/deepseek-v4.1-flash"
+        assert resolve_model_request("openrouter/deepseek/deepseek-v4.1-flash-1017").model == (
+            "deepseek/deepseek-v4.1-flash-1017"
         )
         assert resolve_model_request("codex/gpt-6.1-sol").provider == "codex"
 

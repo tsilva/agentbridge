@@ -11,13 +11,13 @@ _OPENROUTER_TRANSPORT_NAMES = frozenset({
 })
 DEFAULT_POOL_SIZE = 1
 DEFAULT_CHAT_MODEL = "codex/gpt-6.1-sol"
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 DEFAULT_ENV_CONTENT = """# AgentBridge local configuration
 # Keep API keys on this machine only. Values in the process environment override this file.
 OPENROUTER_API_KEY=
 OPENROUTER_SITE_URL=
 OPENROUTER_APP_NAME=agentbridge
-OPENROUTER_DEFAULT_MODEL=deepseek/deepseek-v4.1-flash
+OPENROUTER_DEFAULT_MODEL=deepseek/deepseek-v4.1-flash-1017
 AGENTBRIDGE_DEFAULT_MODEL=codex/gpt-6.1-sol
 # Optional forward proxy for OpenRouter requests only.
 OPENROUTER_PROXY_URL=

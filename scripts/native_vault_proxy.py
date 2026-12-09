@@ -14,7 +14,7 @@ from uuid import UUID
 
 PREFIX = Path.home() / ".config/infisical"
 PROFILE = PREFIX / "native-proxy/agentbridge.json"
-CLI = PREFIX / "cli/0.45.6/infisical"
+CLI = PREFIX / "cli/0.45.14/infisical"
 INSTANCE = "https://app.infisical.com"
 SOURCE_SECRET = "AGENT_VAULT_PROXY_TOKEN"
 CA_SECRET = "AGENT_VAULT_CA_PRIVATE_KEY"

@@ -17,10 +17,23 @@ updated whenever those surfaces change instead of duplicating them here.
   public. Preserve OpenAI-compatible response and error shapes.
 - Claude clients are created lazily, reused by model, and capped by the worker
   count. Do not warm clients at startup.
-- Claude sessions use `setting_sources=None`, the Claude Code preset system
-  prompt, and `tools=[]` for isolated pure-chat operation.
+- Claude sessions use `setting_sources=[]`, `strict_mcp_config=True` with no
+  MCP servers, the Claude Code preset system prompt, and `tools=[]` for isolated
+  pure-chat operation. Enforce these limits at launch; do not modify shared
+  skills, plugins or MCP configuration to isolate the bridge.
 - Codex runs ephemerally with read-only sandboxing, no approvals, and ignored
-  project rules. OpenAI-style tool calls are emulated through prompted JSON.
+  user configuration/project rules. Chat requests disable built-in execution,
+  web/browser/computer access, apps/plugins and MCP servers. Only dedicated
+  image requests enable image generation. OpenAI-style tool calls are emulated
+  through prompted JSON.
+- External-tool Codex runs explicitly disable inherited MCP servers at launch
+  and reject any remaining enabled server before thread creation; an empty
+  merged MCP table is insufficient. Only caller-supplied dynamic tools belong
+  in these runs.
+- Treat each request's supplied tool definitions as the complete function
+  allowlist. Reject undeclared responses/callbacks and unexpected native tool
+  activity on all Codex requests, including ordinary text and streaming calls.
+  Dedicated image requests allow only their explicit image-generation capability.
 - Session logs are displayed by the dashboard; saved attachments are persisted
   alongside them. Preserve their existing schema.
 
@@ -72,24 +85,24 @@ renewal, credential rotation, app-default change or deployment.
 ## Dashboard audit
 
 Use the project-level
-[$agentbridge-dashboard-audit](.codex/skills/agentbridge-dashboard-audit/SKILL.md)
+[$agentbridge_dashboard-audit](.agents/skills/agentbridge_dashboard-audit/SKILL.md)
 for hands-on local dashboard testing, reproducing and fixing requested bugs,
-and verifying an authorized local reinstall/restart. It covers native in-app
-Browser testing, deterministic fixtures, and regression verification.
+and verifying an authorized local reinstall/restart. It covers browser testing under the global Brave Stable Agents policy,
+deterministic fixtures, and regression verification.
 
 ## Release workflow
 
-Use the project-level `$build-release` skill for version selection, release
+Use the project-level `$agentbridge_build-release` skill for version selection, release
 validation, publishing, GitHub Release creation, and PyPI verification.
 Normal release and validation builds run in GitHub Actions; use local compilation
 only when explicitly requested. Validation dispatches never publish.
 
-Use the native Codex Desktop in-app Browser for dashboard verification, and do
-not disturb an existing development server.
+Follow the global Brave Stable Agents browser policy for dashboard verification,
+and do not disturb an existing development server.
 
 ## Shared release procedure
 
-The project `build-release` skill composes `$release-workflow` from
-`/Users/tsilva/.codex/skills/release-workflow/SKILL.md`.
+The project `agentbridge_build-release` skill composes `$private-skills_release-workflow` from
+`/Users/tsilva/.agents/skills/private-skills_release-workflow/SKILL.md`.
 Read both for release work; keep project commands, version policy, artifact
 requirements, and approval gates in the project adapter.

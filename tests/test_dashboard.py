@@ -462,7 +462,7 @@ class TestDashboardChatPage:
         assert config['default_model'] in [model['slug'] for model in config['available_models']]
 
     @pytest.mark.parametrize("model", [
-        "openrouter/default", "openrouter/deepseek/deepseek-v4.1-flash",
+        "openrouter/default", "openrouter/deepseek/deepseek-v4.1-flash-1017",
         "openrouter/example/custom-model",
     ])
     def test_user_default_is_available_and_selected(self, monkeypatch, model):

@@ -30,6 +30,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
 
 from . import __version__
+from .batch_runs import create_batch_runs_router
+from .codex_limits import create_codex_limits_router
 from .config import (
     DEFAULT_POOL_SIZE,
     ensure_user_config,
@@ -38,6 +40,7 @@ from .config import (
     user_env_path,
 )
 from .dashboard import DashboardState, create_dashboard_router
+from .external_tools import create_agent_runs_router
 from .models import (
     CODEX_DEFAULT_REASONING_EFFORT_BY_MODEL,
     ChatCompletionChunk,
@@ -69,6 +72,7 @@ from .models import (
     resolve_model_request,
 )
 from .pool import ClientPool
+from .tracing import Outcome, RequestTrace, create_trace_providers, failure_outcome
 
 load_user_env()
 
@@ -360,10 +364,14 @@ MAX_LOG_FILES = int(os.environ.get("MAX_LOG_FILES", 1000))
 class SessionLogger:
     """Logs a single Claude request/response session to a JSON file."""
 
-    def __init__(self, request_id: str, model: str, *, store: bool = True):
+    def __init__(
+        self, request_id: str, model: str, *, store: bool = True,
+        trace: RequestTrace | None = None,
+    ):
         self.request_id = request_id
         self.model = model
         self.store = store
+        self.trace = trace or RequestTrace("chat", request_id, "", model)
         self.start_time = datetime.now(timezone.utc)
         self.chunks: list[str] = []
         self.finish_reason: str | None = None
@@ -375,6 +383,7 @@ class SessionLogger:
         self.traceback_str: str | None = None
         self.input_tokens: int | None = None
         self.output_tokens: int | None = None
+        self.cached_input_tokens: int | None = None
 
         # A non-persistent request must not create session-log artifacts.
         self.log_dir = session_log_dir(create=store)
@@ -393,10 +402,13 @@ class SessionLogger:
         self.acquire_ms = acquire_ms
         self.query_ms = query_ms
 
-    def log_usage(self, input_tokens: int, output_tokens: int) -> None:
+    def log_usage(
+        self, input_tokens: int, output_tokens: int, *, cached_input_tokens: int | None = None,
+    ) -> None:
         """Record token usage."""
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
+        self.cached_input_tokens = cached_input_tokens
 
     def log_error(
         self,
@@ -414,6 +426,18 @@ class SessionLogger:
             self.traceback_str = traceback_str
         if pool_snapshot is not None:
             self.pool_snapshot = pool_snapshot
+
+    def finish_trace(self, outcome: Outcome) -> None:
+        if self.exception_type == "TimeoutError":
+            outcome = "timeout"
+        elif self.exception_type == "CancelledError":
+            outcome = "cancelled"
+        elif self.error is not None and outcome == "completed":
+            outcome = "failed"
+        self.trace.finish(
+            outcome, input_tokens=self.input_tokens, output_tokens=self.output_tokens,
+            cached_tokens=self.cached_input_tokens,
+        )
 
     def write(
         self,
@@ -453,6 +477,8 @@ class SessionLogger:
             usage["input_tokens"] = self.input_tokens
         if self.output_tokens is not None:
             usage["output_tokens"] = self.output_tokens
+        if self.cached_input_tokens is not None:
+            usage["cached_input_tokens"] = self.cached_input_tokens
 
         data = {
             "request_id": self.request_id,
@@ -468,6 +494,7 @@ class SessionLogger:
             "response": full_response,
             "finish_reason": self.finish_reason,
             "timing": timing,
+            "timeline": self.trace.snapshot(),
             "usage": usage,
             "error": self.error,
             "exception_type": self.exception_type,
@@ -671,6 +698,7 @@ async def lifespan(app: FastAPI):
     _pool_size = int(os.environ.get("POOL_SIZE", DEFAULT_POOL_SIZE))
     _pool_lock = asyncio.Lock()
     codex_semaphore = asyncio.Semaphore(_pool_size)
+    app.state.trace_providers = create_trace_providers()
 
     parent_watch_task: asyncio.Task | None = None
     raw_parent_pid = os.environ.get("AGENTBRIDGE_PARENT_PID")
@@ -689,12 +717,32 @@ async def lifespan(app: FastAPI):
                 await parent_watch_task
             except asyncio.CancelledError:
                 pass
-        if pool is not None:
-            await pool.shutdown()
-            pool = None
+        try:
+            if pool is not None:
+                await pool.shutdown()
+                pool = None
+        finally:
+            providers = app.state.trace_providers
+            app.state.trace_providers = {}
+            for provider in providers.values():
+                await asyncio.to_thread(provider.shutdown)
 
 
 app = FastAPI(title="AgentBridge", version=__version__, lifespan=lifespan)
+
+app.include_router(
+    create_agent_runs_router(
+        lambda: _codex_binary(), lambda: _get_codex_semaphore(), dashboard_state,
+    )
+)
+
+app.include_router(
+    create_batch_runs_router(
+        lambda: _codex_binary(), lambda: _get_codex_semaphore(), lambda: _pool_size,
+    )
+)
+
+app.include_router(create_codex_limits_router(lambda: _codex_binary()))
 
 app.include_router(
     create_dashboard_router(
@@ -956,6 +1004,9 @@ def parse_tool_response(text: str, tools: list[Tool]) -> tuple[str, list[ToolCal
     Returns:
         Tuple of (remaining_text, tool_calls)
     """
+    if not tools:
+        return text, []
+    allowed_names = {tool.function.name for tool in tools}
     # Try to find JSON in the response
     # Look for JSON block or raw JSON
     json_patterns = [
@@ -975,6 +1026,8 @@ def parse_tool_response(text: str, tools: list[Tool]) -> tuple[str, list[ToolCal
                 # extract the named function call
                 if len(tools) > 1 and "function" in data and "arguments" in data:
                     name = data["function"]
+                    if not isinstance(name, str) or name not in allowed_names:
+                        raise RuntimeError("Model requested a tool outside this call's definitions")
                     arguments = json.dumps(data["arguments"])
                 else:
                     # Single tool, or multi-tool fallback to first tool
@@ -1015,6 +1068,17 @@ async def send_query(client, prompt: str | list[dict], session_id: str = "defaul
         await client.query(prompt, session_id=session_id)
 
 
+def _completion_usage(counts: dict[str, int]) -> dict[str, Any]:
+    prompt = counts.get("input_tokens", 0)
+    completion = counts.get("output_tokens", 0)
+    usage = {"prompt_tokens": prompt, "completion_tokens": completion,
+             "total_tokens": prompt + completion}
+    cached = counts.get("cached_input_tokens")
+    if cached is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    return usage
+
+
 class ClaudeResponse:
     """Container for Claude SDK response with text and/or tool calls."""
 
@@ -1032,17 +1096,9 @@ class ClaudeResponse:
     def finish_reason(self) -> str:
         return "tool_calls" if self.has_tool_calls else "stop"
 
-    def get_usage(self) -> dict[str, int]:
+    def get_usage(self) -> dict[str, Any]:
         """Return usage dict with OpenAI-format keys."""
-        if not self.usage:
-            return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        prompt = self.usage.get("input_tokens", 0)
-        completion = self.usage.get("output_tokens", 0)
-        return {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion,
-        }
+        return _completion_usage(self.usage or {})
 
 
 def _get_codex_semaphore() -> asyncio.Semaphore:
@@ -1123,10 +1179,17 @@ def _codex_event_usage(event: dict[str, Any]) -> dict[str, int] | None:
         input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
         output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
         if input_tokens is not None or output_tokens is not None:
-            return {
+            counts = {
                 "input_tokens": int(input_tokens or 0),
                 "output_tokens": int(output_tokens or 0),
             }
+            cached = usage.get("cached_input_tokens")
+            details = usage.get("prompt_tokens_details")
+            if cached is None and isinstance(details, dict):
+                cached = details.get("cached_tokens")
+            if type(cached) is int and 0 <= cached <= counts["input_tokens"]:
+                counts["cached_input_tokens"] = cached
+            return counts
     return None
 
 
@@ -1225,28 +1288,43 @@ def _build_codex_command(
     strict: bool = False,
     image_generation: bool = False,
 ) -> list[str]:
-    """Build a non-interactive Codex CLI command."""
+    """Build an isolated Codex request; user tools are never inherited."""
     cmd = [
         _codex_binary(),
         "-a",
         "never",
     ]
-    if strict:
-        cmd.extend(["--disable", "shell_tool", "--disable", "unified_exec"])
-        cmd.extend(
-            ["--enable", "image_generation"]
-            if image_generation
-            else ["--disable", "image_generation"]
-        )
+    for feature in (
+        "shell_tool",
+        "unified_exec",
+        "apps",
+        "plugins",
+        "remote_plugin",
+        "skill_search",
+        "skill_mcp_dependency_install",
+        "view_image",
+        "sleep_tool",
+        "tool_suggest",
+        "multi_agent",
+        "browser_use",
+        "computer_use",
+        "code_mode",
+    ):
+        cmd.extend(["--disable", feature])
+    cmd.extend(
+        ["--enable", "image_generation"]
+        if image_generation
+        else ["--disable", "image_generation"]
+    )
+    cmd.extend(["-c", 'web_search="disabled"', "-c", "mcp_servers={}"])
     cmd.extend(
         [
             "exec",
             "--json",
             "--ephemeral",
+            "--ignore-user-config",
         ]
     )
-    if strict:
-        cmd.append("--ignore-user-config")
     cmd.extend(
         [
             "--ignore-rules",
@@ -1281,7 +1359,16 @@ class CodexRunResult:
     unexpected_tool_types: tuple[str, ...]
 
 
-def _parse_codex_run(output: str) -> CodexRunResult:
+def _unexpected_codex_item_type(item: dict, *, image_generation: bool = False) -> str | None:
+    """Only conversation metadata is accepted unless this is an explicit image request."""
+    item_type = str(item.get("type") or "")
+    allowed = {"agent_message", "reasoning", "error", "context_compaction", "plan"}
+    if image_generation:
+        allowed.add("image_generation")
+    return None if item_type in allowed else item_type or "unknown"
+
+
+def _parse_codex_run(output: str, *, image_generation: bool = False) -> CodexRunResult:
     """Parse Codex JSONL output, including its trusted thread identifier."""
     full_text = ""
     usage: dict[str, int] | None = None
@@ -1301,14 +1388,8 @@ def _parse_codex_run(output: str) -> CodexRunResult:
                 thread_id = raw_thread_id
         item = event.get("item")
         if isinstance(item, dict):
-            item_type = str(item.get("type") or "")
-            if item_type in {
-                "command_execution",
-                "file_change",
-                "function_call",
-                "mcp_tool_call",
-                "web_search",
-            }:
+            item_type = _unexpected_codex_item_type(item, image_generation=image_generation)
+            if item_type:
                 unexpected_tool_types.append(item_type)
         event_usage = _codex_event_usage(event)
         if event_usage:
@@ -1466,9 +1547,11 @@ async def _call_codex_image(
                 if proc.returncode is None:
                     proc.kill()
                 stdout_bytes, _stderr_bytes = await communicate_task
-                parsed = _parse_codex_run(stdout_bytes.decode(errors="replace"))
+                parsed = _parse_codex_run(
+                    stdout_bytes.decode(errors="replace"), image_generation=True
+                )
                 raise
-            parsed = _parse_codex_run(stdout_bytes.decode(errors="replace"))
+            parsed = _parse_codex_run(stdout_bytes.decode(errors="replace"), image_generation=True)
             if proc.returncode != 0:
                 raise RuntimeError("Codex image generation failed")
             if parsed.unexpected_tool_types:
@@ -1523,10 +1606,12 @@ async def call_codex_cli(
     proc: asyncio.subprocess.Process | None = None
 
     try:
+        session_logger.trace.advance("queue")
         await asyncio.wait_for(semaphore.acquire(), timeout=CODEX_TIMEOUT)
         acquired = True
         acquire_ms = int((time.monotonic() - acquire_start) * 1000)
         query_start = time.monotonic()
+        session_logger.trace.advance("codex_start")
 
         with tempfile.TemporaryDirectory(prefix="agentbridge-codex-") as tmp:
             work_dir = Path(tmp)
@@ -1549,6 +1634,7 @@ async def call_codex_cli(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            session_logger.trace.advance("provider")
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(codex_prompt.encode()),
                 timeout=CODEX_TIMEOUT,
@@ -1565,7 +1651,7 @@ async def call_codex_cli(
 
             if proc.returncode != 0:
                 raise RuntimeError((stderr or stdout or "Codex CLI failed").strip())
-            if strict and parsed_run.unexpected_tool_types:
+            if parsed_run.unexpected_tool_types:
                 raise RuntimeError("Codex used a tool outside the isolated chat profile")
 
             response.text = parsed_text
@@ -1576,7 +1662,9 @@ async def call_codex_cli(
                 session_logger.log_usage(
                     usage.get("input_tokens", 0),
                     usage.get("output_tokens", 0),
+                    cached_input_tokens=usage.get("cached_input_tokens"),
                 )
+            session_logger.trace.end_phase()
 
         if tools and response.text:
             remaining_text, tool_calls = parse_tool_response(response.text, tools)
@@ -1859,6 +1947,7 @@ async def call_openrouter_api(
     query_start = time.monotonic()
 
     try:
+        session_logger.trace.advance("provider")
         payload = _openrouter_payload(request, backend_model, stream=False)
         # Multimodal provider options are forwarded without SDK normalization.
         # This preserves generated images, provider routing, and usage pricing.
@@ -1891,6 +1980,7 @@ async def call_openrouter_api(
                 usage["completion_tokens"],
             )
 
+        session_logger.trace.end_phase()
         logging.info(f"[{request_id}] Completed openrouter | query={query_ms}ms")
         session_logger.log_finish(response.finish_reason)
         return response
@@ -1985,6 +2075,7 @@ async def stream_openrouter_api(
         request_id,
         request.model,
         messages=messages,
+        trace=session_logger.trace,
     )
     created = int(time.time())
     finish_reason = "stop"
@@ -1999,6 +2090,7 @@ async def stream_openrouter_api(
     )
     try:
         yield f"data: {initial_chunk.model_dump_json()}\n\n"
+        session_logger.trace.advance("provider")
         payload = _openrouter_payload(request, backend_model, stream=True)
         async for chunk in _openrouter_stream_chunks(payload):
             if not isinstance(chunk, dict):
@@ -2018,6 +2110,7 @@ async def stream_openrouter_api(
 
             text = _openrouter_delta_text(chunk)
             if text:
+                session_logger.trace.output_started()
                 session_logger.log_chunk(text)
                 dashboard_state.chunk_received(request_id, text)
 
@@ -2027,6 +2120,7 @@ async def stream_openrouter_api(
 
             yield f"data: {json.dumps(chunk)}\n\n"
 
+        session_logger.trace.end_phase()
         query_ms = int((time.monotonic() - query_start) * 1000)
         session_logger.log_timing(0, query_ms)
         logging.info(f"[{request_id}] Completed openrouter | query={query_ms}ms")
@@ -2103,10 +2197,12 @@ async def call_claude_sdk(
         nonlocal _acquire_ms, _query_start
         response = ClaudeResponse()
         acquire_start = time.monotonic()
+        session_logger.trace.advance("claude_acquire")
         claude_pool = await ensure_claude_pool()
         async with claude_pool.acquire(resolved_model, request_id=request_id) as client:
             _acquire_ms = int((time.monotonic() - acquire_start) * 1000)
             _query_start = time.monotonic()
+            session_logger.trace.advance("provider")
             await send_query(client, effective_prompt, session_id=request_id)
             async for msg in client.receive_response():
                 if isinstance(msg, AssistantMessage):
@@ -2125,6 +2221,7 @@ async def call_claude_sdk(
                     break
             query_ms = int((time.monotonic() - _query_start) * 1000)
             session_logger.log_timing(_acquire_ms, query_ms)
+            session_logger.trace.end_phase()
         return response
 
     try:
@@ -2224,6 +2321,7 @@ async def stream_claude_sdk(
         request_id,
         model,
         messages=messages,
+        trace=session_logger.trace,
     )
     created = int(time.time())
     finish_reason = "stop"
@@ -2249,10 +2347,12 @@ async def stream_claude_sdk(
     try:
         yield f"data: {initial_chunk.model_dump_json()}\n\n"
         acquire_start = time.monotonic()
+        session_logger.trace.advance("claude_acquire")
         claude_pool = await ensure_claude_pool()
         async with claude_pool.acquire(resolved_model, request_id=request_id) as client:
             acquire_ms = int((time.monotonic() - acquire_start) * 1000)
             query_start = time.monotonic()
+            session_logger.trace.advance("provider")
             async with asyncio.timeout(CLAUDE_TIMEOUT):
                 await send_query(client, effective_prompt, session_id=request_id)
                 async for msg in client.receive_response():
@@ -2265,6 +2365,8 @@ async def stream_claude_sdk(
 
                                 # If no tools, stream directly; otherwise buffer
                                 if not tools:
+                                    if block.text:
+                                        session_logger.trace.output_started()
                                     chunk = ChatCompletionChunk(
                                         id=request_id,
                                         created=created,
@@ -2288,6 +2390,7 @@ async def stream_claude_sdk(
                         break
             query_ms = int((time.monotonic() - query_start) * 1000)
             session_logger.log_timing(acquire_ms, query_ms)
+            session_logger.trace.end_phase()
 
         # If tools were provided, parse the buffered response
         if tools and full_text:
@@ -2306,6 +2409,7 @@ async def stream_claude_sdk(
                 session_logger.log_chunk(f"[parsed tool_call: {tool_calls[0].function.name}]")
             else:
                 # No tool calls found, stream the buffered text in chunks
+                session_logger.trace.output_started()
                 _CHUNK_SIZE = 100
                 for i in range(0, len(full_text), _CHUNK_SIZE):
                     text_chunk = full_text[i : i + _CHUNK_SIZE]
@@ -2431,6 +2535,7 @@ async def stream_codex_cli(
         request_id,
         model,
         messages=messages,
+        trace=session_logger.trace,
     )
     created = int(time.time())
     finish_reason = "stop"
@@ -2454,10 +2559,12 @@ async def stream_codex_cli(
     try:
         yield f"data: {initial_chunk.model_dump_json()}\n\n"
         acquire_start = time.monotonic()
+        session_logger.trace.advance("queue")
         await asyncio.wait_for(semaphore.acquire(), timeout=CODEX_TIMEOUT)
         acquired = True
         acquire_ms = int((time.monotonic() - acquire_start) * 1000)
         query_start = time.monotonic()
+        session_logger.trace.advance("codex_start")
 
         with tempfile.TemporaryDirectory(prefix="agentbridge-codex-") as tmp:
             work_dir = Path(tmp)
@@ -2481,6 +2588,7 @@ async def stream_codex_cli(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            session_logger.trace.advance("provider")
             stderr_task = asyncio.create_task(proc.stderr.read())
             assert proc.stdin is not None
             proc.stdin.write(codex_prompt.encode())
@@ -2498,19 +2606,9 @@ async def stream_codex_cli(
                     except json.JSONDecodeError:
                         continue
 
-                    if strict:
-                        item = event.get("item")
-                        item_type = str(item.get("type") or "") if isinstance(item, dict) else ""
-                        if item_type in {
-                            "command_execution",
-                            "file_change",
-                            "function_call",
-                            "mcp_tool_call",
-                            "web_search",
-                        }:
-                            raise RuntimeError(
-                                "Codex used a tool outside the isolated chat profile"
-                            )
+                    item = event.get("item")
+                    if isinstance(item, dict) and _unexpected_codex_item_type(item):
+                        raise RuntimeError("Codex used a tool outside the isolated chat profile")
 
                     event_error = _codex_event_error(event)
                     if event_error:
@@ -2518,14 +2616,12 @@ async def stream_codex_cli(
 
                     event_usage = _codex_event_usage(event)
                     if event_usage:
-                        prompt_tokens = event_usage.get("input_tokens", 0)
-                        completion_tokens = event_usage.get("output_tokens", 0)
-                        stream_usage = Usage(
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            total_tokens=prompt_tokens + completion_tokens,
+                        stream_usage = Usage(**_completion_usage(event_usage))
+                        session_logger.log_usage(
+                            stream_usage.prompt_tokens,
+                            stream_usage.completion_tokens,
+                            cached_input_tokens=event_usage.get("cached_input_tokens"),
                         )
-                        session_logger.log_usage(prompt_tokens, completion_tokens)
 
                     delta, full_text = _codex_event_text_delta(event, full_text)
                     if not delta:
@@ -2533,6 +2629,7 @@ async def stream_codex_cli(
                     session_logger.log_chunk(delta)
                     dashboard_state.chunk_received(request_id, delta)
                     if not tools:
+                        session_logger.trace.output_started()
                         chunk = ChatCompletionChunk(
                             id=request_id,
                             created=created,
@@ -2561,6 +2658,7 @@ async def stream_codex_cli(
                     session_logger.log_chunk(final_delta)
                     dashboard_state.chunk_received(request_id, final_delta)
                     if not tools:
+                        session_logger.trace.output_started()
                         chunk = ChatCompletionChunk(
                             id=request_id,
                             created=created,
@@ -2572,6 +2670,7 @@ async def stream_codex_cli(
 
         query_ms = int((time.monotonic() - query_start) * 1000)
         session_logger.log_timing(acquire_ms, query_ms)
+        session_logger.trace.end_phase()
 
         if tools and full_text:
             remaining_text, tool_calls = parse_tool_response(full_text, tools)
@@ -2587,6 +2686,7 @@ async def stream_codex_cli(
                     yield f"data: {chunk.model_dump_json()}\n\n"
                 session_logger.log_chunk(f"[parsed tool_call: {tool_calls[0].function.name}]")
             else:
+                session_logger.trace.output_started()
                 _CHUNK_SIZE = 100
                 for i in range(0, len(full_text), _CHUNK_SIZE):
                     text_chunk = full_text[i : i + _CHUNK_SIZE]
@@ -2678,7 +2778,7 @@ async def stream_codex_cli(
 
 
 @app.post("/api/v1/chat/completions")
-async def chat_completions(request: ChatCompletionRequest):
+async def chat_completions(request: ChatCompletionRequest, http_request: Request = None):
     """OpenAI-compatible chat completions endpoint.
 
     Note: Concurrency is managed by the client pool (POOL_SIZE env var).
@@ -2706,11 +2806,16 @@ async def chat_completions(request: ChatCompletionRequest):
     _warn_unsupported_params(request, model_resolution.provider)
 
     request_id = f"chatcmpl-{uuid4().hex[:12]}"
+    trace = RequestTrace(
+        "chat", request_id, model_resolution.provider, model_resolution.model or request.model,
+        http_request, stream=request.stream, export=request.store is not False,
+    )
     prompt = format_messages(request.messages)
     session_logger = SessionLogger(
         request_id,
         request.model,
         store=request.store is not False,
+        trace=trace,
     )
     # Serialize messages for dashboard display
     dash_messages = [
@@ -2724,6 +2829,7 @@ async def chat_completions(request: ChatCompletionRequest):
     if request.stream:
 
         async def stream_with_logging():
+            outcome: Outcome = "completed"
             try:
                 if model_resolution.provider == "codex":
                     provider_stream = stream_codex_cli(
@@ -2757,10 +2863,19 @@ async def chat_completions(request: ChatCompletionRequest):
                 async with aclosing(provider_stream):
                     async for chunk in provider_stream:
                         yield chunk
+            except BaseException as exc:
+                if session_logger.finish_reason is None:
+                    outcome = failure_outcome(exc)
+                raise
             finally:
                 if session_logger.finish_reason is None and session_logger.error is None:
-                    session_logger.log_error("Request cancelled", exception_type="CancelledError")
-                    dashboard_state.request_errored(request_id, "Request cancelled")
+                    error, exception_type = {
+                        "failed": ("Request failed", None),
+                        "timeout": ("Request timed out", "TimeoutError"),
+                    }.get(outcome, ("Request cancelled", "CancelledError"))
+                    session_logger.log_error(error, exception_type=exception_type)
+                    dashboard_state.request_errored(request_id, error)
+                session_logger.finish_trace(outcome)
                 session_logger.write(
                     request.messages,
                     request.stream,
@@ -2782,7 +2897,9 @@ async def chat_completions(request: ChatCompletionRequest):
         request_id,
         request.model,
         messages=dash_messages,
+        trace=trace,
     )
+    outcome: Outcome = "completed"
     try:
         if model_resolution.provider == "claudecode":
             response = await call_claude_sdk(
@@ -2808,14 +2925,20 @@ async def chat_completions(request: ChatCompletionRequest):
                 session_logger,
             )
     except BaseException as exc:
+        outcome = failure_outcome(exc)
         dashboard_error = session_logger.error or str(exc) or "Request failed"
-        if session_logger.exception_type not in {None, "TimeoutError", "CancelledError"}:
+        if session_logger.error is None:
+            if outcome == "cancelled":
+                dashboard_error = "Request cancelled"
+            session_logger.log_error(dashboard_error, exception_type=type(exc).__name__)
+        elif session_logger.exception_type not in {None, "TimeoutError", "CancelledError"}:
             dashboard_error = f"{session_logger.exception_type}: {dashboard_error}"
         dashboard_state.request_errored(request_id, dashboard_error)
         raise
     else:
         dashboard_state.request_completed(request_id)
     finally:
+        session_logger.finish_trace(outcome)
         session_logger.write(
             request.messages,
             request.stream,

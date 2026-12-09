@@ -162,7 +162,7 @@ async def test_extended_stream_retains_options_usage_and_gateway_credentials(mon
 
         captured.append(request)
         body = json.loads(request.content)
-        assert body["model"] == "deepseek/deepseek-v4.1-flash"
+        assert body["model"] == "deepseek/deepseek-v4.1-flash-1017"
         assert body["session_id"] == "session"
         assert body["max_completion_tokens"] == 2400
         assert request.headers["authorization"] == "Bearer gateway-owned"
@@ -179,7 +179,7 @@ async def test_extended_stream_retains_options_usage_and_gateway_credentials(mon
         chunk
         async for chunk in server._openrouter_stream_chunks(
             {
-                "model": "deepseek/deepseek-v4.1-flash",
+                "model": "deepseek/deepseek-v4.1-flash-1017",
                 "messages": [],
                 "stream": True,
                 "session_id": "session",

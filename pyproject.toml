@@ -23,6 +23,7 @@ dependencies = [
     "openrouter==1.1.31",
     "httpx>=0.28.1,<0.29",
     "pillow>=13.0.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.39,<2",
 ]
 
 [project.optional-dependencies]
@@ -72,10 +73,13 @@ required-version = "==0.11.13"
 exclude-newer = "7 days"
 constraint-dependencies = [
   "anyio>=4.14.2",
+  "certifi>=2026.10.18",
   "click>=8.3.3",
   "cryptography>=50.0.0",
+  "filelock>=4.2.1",
   "idna>=3.15",
   "mcp>=1.30.0",
+  "msgpack>=1.2.3",
   "pydantic-settings>=2.14.2",
   "pygments>=2.20.0",
   "pyjwt>=2.15.0",

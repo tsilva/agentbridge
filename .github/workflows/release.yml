@@ -82,7 +82,7 @@ jobs:
       - name: Audit dependencies
         run: uv run --frozen --extra test --python ${{ matrix.python-version }} pip-audit
       - name: Lint
-        run: uv run --frozen --extra test --python ${{ matrix.python-version }} ruff check agentbridge tests .codex/skills/build-release/scripts/release_build.py
+        run: uv run --frozen --extra test --python ${{ matrix.python-version }} ruff check agentbridge tests .agents/skills/agentbridge_build-release/scripts/release_build.py
       - name: Validate Svelte dashboard
         run: |
           npm install --global pnpm@10.33.0 --ignore-scripts --min-release-age=10080
@@ -171,14 +171,14 @@ jobs:
       - name: Install Python 3.12
         run: uv python install 3.12
       - name: Validate release metadata
-        run: python .codex/skills/build-release/scripts/release_build.py ci-metadata
+        run: python .agents/skills/agentbridge_build-release/scripts/release_build.py ci-metadata
       - name: Require an unused publication version
         if: needs.changes.outputs.should-publish == 'true' && steps.check-version.outputs.tag_exists == 'false'
-        run: python .codex/skills/build-release/scripts/release_build.py ci-metadata --require-unused
+        run: python .agents/skills/agentbridge_build-release/scripts/release_build.py ci-metadata --require-unused
       - name: Build package
         run: uv build
       - name: Audit distributions and installed wheel
-        run: python .codex/skills/build-release/scripts/release_build.py audit-dist
+        run: python .agents/skills/agentbridge_build-release/scripts/release_build.py audit-dist
       - name: Store package artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

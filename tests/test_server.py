@@ -12,6 +12,7 @@ import io
 import json
 import os
 import signal
+import sys
 from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -33,6 +34,7 @@ from agentbridge.models import (
 )
 from agentbridge.server import (
     ClaudeResponse,
+    SessionLogger,
     _build_codex_command,
     _call_codex_image,
     _cleanup_codex_generated_thread,
@@ -278,6 +280,18 @@ class TestParseToolResponse:
         assert len(tool_calls) == 1
         assert tool_calls[0].function.name == "tool2"
 
+    def test_undeclared_tool_name_is_rejected(self):
+        tools = [
+            Tool(type="function", function=FunctionDefinition(name="get_weather")),
+            Tool(type="function", function=FunctionDefinition(name="get_time")),
+        ]
+        with pytest.raises(RuntimeError, match="outside this call's definitions"):
+            parse_tool_response('{"function":"run_shell","arguments":{}}', tools)
+
+    def test_empty_tool_list_never_returns_tool_calls(self):
+        text = '{"function":"run_shell","arguments":{}}'
+        assert parse_tool_response(text, []) == (text, [])
+
     def test_no_json_returns_original_text(self):
         """No JSON returns original text."""
         text = "This is just plain text with no JSON."
@@ -382,14 +396,41 @@ class TestCodexHelpers:
                 "high",
             )
 
-        assert cmd[:4] == ["/bin/codex", "-a", "never", "exec"]
+        assert cmd[:3] == ["/bin/codex", "-a", "never"]
+        assert cmd.index("-a") < cmd.index("exec")
         assert cmd[-1] == "-"
         model_arg_index = cmd.index("-m")
         assert cmd[model_arg_index + 1] == "gpt-5.4-mini"
-        reasoning_arg_index = cmd.index("-c")
-        assert cmd[reasoning_arg_index + 1] == 'model_reasoning_effort="high"'
+        assert ("-c", 'model_reasoning_effort="high"') in list(zip(cmd, cmd[1:]))
         image_arg_index = cmd.index("--image")
         assert cmd[image_arg_index + 1] == "/tmp/work/image.png"
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_chat_command_excludes_inherited_and_builtin_tools(self, strict):
+        """Ordinary text requests must receive the same tool isolation as strict requests."""
+        with patch("agentbridge.server._codex_binary", return_value="/bin/codex"):
+            cmd = _build_codex_command(
+                "gpt-6.1-sol", Path("/tmp/work"), Path("/tmp/work/out.txt"), [], strict=strict
+            )
+
+        pairs = list(zip(cmd, cmd[1:]))
+        for feature in (
+            "shell_tool",
+            "unified_exec",
+            "apps",
+            "plugins",
+            "multi_agent",
+            "browser_use",
+            "computer_use",
+            "code_mode",
+            "image_generation",
+        ):
+            assert ("--disable", feature) in pairs
+        assert ("-c", 'web_search="disabled"') in pairs
+        assert ("-c", "mcp_servers={}") in pairs
+        assert cmd.count("--ignore-user-config") == 1
+        assert ("--sandbox", "read-only") in pairs
+        assert "--enable" not in cmd
 
     def test_strict_image_command_isolates_config_and_enables_only_image_profile(self):
         with patch("agentbridge.server._codex_binary", return_value="/bin/codex"):
@@ -415,6 +456,8 @@ class TestCodexHelpers:
         assert ["--disable", "shell_tool"] == cmd[3:5]
         assert "unified_exec" in cmd[:exec_index]
         assert "image_generation" in cmd[:exec_index]
+        assert ("--enable", "image_generation") in list(zip(cmd, cmd[1:]))
+        assert ("--disable", "plugins") in list(zip(cmd, cmd[1:]))
         assert cmd[cmd.index("--output-schema") + 1] == "/tmp/work/schema.json"
 
     @pytest.mark.parametrize(
@@ -468,18 +511,29 @@ class TestCodexHelpers:
         assert parsed.thread_id == thread_id
         assert parsed.unexpected_tool_types == ("command_execution",)
 
+    @pytest.mark.parametrize("kind", ["mcp_tool_call", "function_call", "future_tool_call"])
+    def test_all_chat_runs_reject_native_and_unknown_tools(self, kind):
+        parsed = _parse_codex_run(json.dumps({"type": "item.started", "item": {"type": kind}}))
+        assert parsed.unexpected_tool_types == (kind,)
+
+    def test_image_generation_requires_an_explicit_image_request(self):
+        output = json.dumps({"type": "item.completed", "item": {"type": "image_generation"}})
+        assert _parse_codex_run(output).unexpected_tool_types == ("image_generation",)
+        assert _parse_codex_run(output, image_generation=True).unexpected_tool_types == ()
+
     def test_codex_output_schema_extracts_openai_wrapper(self):
         schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-        assert _codex_output_schema(
-            {
-                "type": "json_schema",
-                "json_schema": {"name": "answer", "strict": True, "schema": schema},
-            }
-        ) == schema
+        assert (
+            _codex_output_schema(
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "strict": True, "schema": schema},
+                }
+            )
+            == schema
+        )
 
-    def test_generated_image_is_read_only_from_exact_thread_directory(
-        self, tmp_path, monkeypatch
-    ):
+    def test_generated_image_is_read_only_from_exact_thread_directory(self, tmp_path, monkeypatch):
         thread_id = "019feb8d-47c8-78e2-ba97-2d62a15b71c0"
         directory = tmp_path / "generated_images" / thread_id
         directory.mkdir(parents=True)
@@ -498,8 +552,9 @@ class TestCodexHelpers:
         (directory / "result.png").write_bytes(_png_bytes())
         monkeypatch.setenv("CODEX_HOME", str(tmp_path))
 
-        with patch("agentbridge.server.MAX_IMAGE_OUTPUT_BYTES", 4), pytest.raises(
-            RuntimeError, match="size limit"
+        with (
+            patch("agentbridge.server.MAX_IMAGE_OUTPUT_BYTES", 4),
+            pytest.raises(RuntimeError, match="size limit"),
         ):
             _read_codex_generated_image(thread_id)
 
@@ -914,9 +969,7 @@ class TestImageGenerationEndpoint:
     def test_returns_one_valid_base64_image(self, test_client):
         source = _png_bytes()
         generated = _png_bytes()
-        call = AsyncMock(
-            return_value=(generated, {"input_tokens": 11, "output_tokens": 7})
-        )
+        call = AsyncMock(return_value=(generated, {"input_tokens": 11, "output_tokens": 7}))
         with (
             patch("agentbridge.server._call_codex_image", new=call),
             patch.object(
@@ -974,9 +1027,7 @@ class TestImageGenerationEndpoint:
             json={
                 "model": model,
                 "prompt": "clean this page",
-                "input_references": [
-                    {"type": "image_url", "image_url": {"url": reference}}
-                ],
+                "input_references": [{"type": "image_url", "image_url": {"url": reference}}],
                 "store": store,
             },
         )
@@ -1047,9 +1098,7 @@ class TestChatCompletionsValidation:
         # Should not be 422 (validation error)
         assert response.status_code != 422
 
-    def test_codex_multimodal_schema_request_uses_strict_profile_without_storage(
-        self, test_client
-    ):
+    def test_codex_multimodal_schema_request_uses_strict_profile_without_storage(self, test_client):
         provider_response = ClaudeResponse()
         provider_response.text = '{"ok":true}'
         call = AsyncMock(return_value=provider_response)
@@ -1073,9 +1122,7 @@ class TestChatCompletionsValidation:
                                 {"type": "text", "text": "Inspect this untrusted page."},
                                 {
                                     "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:image/png;base64,{source}"
-                                    },
+                                    "image_url": {"url": f"data:image/png;base64,{source}"},
                                 },
                             ],
                         }
@@ -1207,8 +1254,9 @@ async def test_stream_closed_after_first_chunk_is_saved_as_cancelled(model, monk
     from agentbridge.server import chat_completions
 
     monkeypatch.setenv("LOG_DIR", str(tmp_path))
-    request = ChatCompletionRequest(model=model, messages=[Message(role="user", content="test")],
-                                    stream=True)
+    request = ChatCompletionRequest(
+        model=model, messages=[Message(role="user", content="test")], stream=True
+    )
     response = await chat_completions(request)
     request_id = response.headers["x-request-id"]
     iterator = response.body_iterator
@@ -1321,12 +1369,115 @@ async def test_completed_stream_is_not_saved_as_cancelled(monkeypatch):
         yield "data: [DONE]\n\n"
 
     monkeypatch.setattr("agentbridge.server.stream_codex_cli", completed)
-    response = await chat_completions(ChatCompletionRequest(
-        model="codex/gpt-6.1-sol", messages=[Message(role="user", content="test")],
-        stream=True, store=False,
-    ))
+    response = await chat_completions(
+        ChatCompletionRequest(
+            model="codex/gpt-6.1-sol",
+            messages=[Message(role="user", content="test")],
+            stream=True,
+            store=False,
+        )
+    )
     with patch("agentbridge.server.SessionLogger.write") as write:
         assert [chunk async for chunk in response.body_iterator] == ["data: [DONE]\n\n"]
         write.assert_called_once()
     assert saved_logger.error is None
     assert saved_logger.finish_reason == "stop"
+
+
+async def test_ordinary_codex_chat_rejects_runtime_tool_activity(monkeypatch):
+    from agentbridge.server import SessionLogger, call_codex_cli
+
+    proc = AsyncMock()
+    proc.returncode = 0
+    proc.communicate.return_value = (
+        (json.dumps({"type": "item.started", "item": {"type": "mcp_tool_call"}}) + "\n").encode(),
+        b"",
+    )
+    monkeypatch.setattr("agentbridge.server._codex_binary", lambda: "/bin/codex")
+    with patch("agentbridge.server.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+        with pytest.raises(RuntimeError, match="outside the isolated chat"):
+            await call_codex_cli(
+                "hello",
+                "codex/gpt-6.1-sol",
+                SessionLogger("test-unlisted-tool", "codex/gpt-6.1-sol", store=False),
+            )
+
+
+@pytest.mark.parametrize(("stream", "cached"), [(False, 0), (False, None), (True, 2048)])
+def test_codex_cache_usage_survives_api(test_client, monkeypatch, stream, cached):
+    counts = {"input_tokens": 3072, "output_tokens": 12}
+    if cached is not None:
+        counts["cached_input_tokens"] = cached
+    events = "\n".join([
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}),
+        json.dumps({"type": "turn.completed", "usage": counts}),
+    ])
+    monkeypatch.setattr("agentbridge.server._build_codex_command", lambda *args, **kwargs: [
+        sys.executable, "-c", f"import sys; sys.stdin.read(); print({events!r}, flush=True)",
+    ])
+    response = test_client.post("/api/v1/chat/completions", json={
+        "model": "codex/gpt-6.1-sol", "stream": stream, "store": False,
+        "messages": [{"role": "user", "content": "Reply OK."}],
+    })
+    assert response.status_code == 200
+    if stream:
+        chunks = [json.loads(line[6:]) for line in response.text.splitlines()
+                  if line.startswith("data: {")]
+        usage = chunks[-1]["usage"]
+    else:
+        usage = response.json()["usage"]
+    expected = {"prompt_tokens": 3072, "completion_tokens": 12, "total_tokens": 3084}
+    if cached is not None:
+        expected["prompt_tokens_details"] = {"cached_tokens": cached}
+    assert usage == expected
+
+
+def test_session_log_keeps_zero_cached_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    logger = SessionLogger("test-cache-usage", "codex/gpt-6.1-sol")
+    logger.log_usage(1024, 15, cached_input_tokens=0)
+    logger.write([Message(role="user", content="Reply OK.")], False, None, None)
+    log = json.loads(logger.log_path.read_bytes())
+    assert log["usage"] == {"input_tokens": 1024, "output_tokens": 15, "cached_input_tokens": 0}
+
+
+async def test_ordinary_codex_stream_stops_on_undeclared_tool_before_emitting_content(monkeypatch):
+    import asyncio
+    import sys
+
+    from agentbridge.server import SessionLogger, stream_codex_cli
+
+    real_spawn = asyncio.create_subprocess_exec
+    process = None
+    output = "\n".join(
+        [
+            json.dumps({"type": "item.started", "item": {"type": "future_tool_call"}}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": "SHOULD_NOT_BE_RETURNED"},
+                }
+            ),
+        ]
+    )
+    script = f"import time; print({output!r}, flush=True); time.sleep(60)"
+
+    async def spawn(*args, **kwargs):
+        nonlocal process
+        process = await real_spawn(sys.executable, "-c", script, **kwargs)
+        return process
+
+    monkeypatch.setattr("agentbridge.server.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("agentbridge.server._codex_binary", lambda: "/bin/codex")
+    logger = SessionLogger("test-stream-unlisted-tool", "codex/gpt-6.1-sol", store=False)
+
+    async def consume():
+        return [
+            chunk
+            async for chunk in stream_codex_cli("hello", logger.model, logger.request_id, logger)
+        ]
+
+    chunks = await asyncio.wait_for(consume(), timeout=5)
+    assert any('"error"' in chunk for chunk in chunks)
+    assert not any("SHOULD_NOT_BE_RETURNED" in chunk for chunk in chunks)
+    assert process.returncode is not None

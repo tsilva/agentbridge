@@ -32,7 +32,9 @@ def make_options(model: str):
     return ClaudeAgentOptions(
         cli_path=os.environ.get("CLAUDE_BIN"),
         max_turns=1,
-        setting_sources=None,  # Don't load user filesystem settings
+        setting_sources=[],  # Explicitly exclude user/project/local settings
+        mcp_servers={},
+        strict_mcp_config=True,  # Exclude global, project and plugin MCP servers
         system_prompt={"type": "preset", "preset": "claude_code"},
         model=model,
         env={"CLAUDE_CODE_BRIDGE": "1"},

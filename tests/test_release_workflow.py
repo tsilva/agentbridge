@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 HELPER = (
     Path(__file__).resolve().parents[1]
-    / '.codex/skills/build-release/scripts/release_build.py'
+    / '.agents/skills/agentbridge_build-release/scripts/release_build.py'
 )
 SPEC = importlib.util.spec_from_file_location('release_build', HELPER)
 release = importlib.util.module_from_spec(SPEC)

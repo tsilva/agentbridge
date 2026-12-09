@@ -25,9 +25,10 @@
     ['Failed', filtered.filter(request => !request.is_active && request.error)],
   ]);
 
-  async function loadDetail() {
+  async function loadDetail({ missingRetries = 4 } = {}) {
     liveStream?.close();
     clearTimeout(retryTimer);
+    retryTimer = undefined;
     detailController?.abort();
     const current = ++generation;
     if (!selectedId || disposed) { detail = null; loading = false; return; }
@@ -37,11 +38,17 @@
     error = '';
     try {
       const response = await fetch('/dashboard/request/' + encodeURIComponent(id), { signal: detailController.signal });
+      if (current !== generation || disposed) return;
+      // The request can leave the live list before its log is written.
+      if (response.status === 404 && missingRetries > 0 && detail?.request_id === id && detail.is_active) {
+        retryTimer = setTimeout(() => loadDetail({ missingRetries: missingRetries - 1 }), 500);
+        return;
+      }
       if (!response.ok) throw new Error(response.status === 404 ? 'Request not found' : 'Could not load request details');
       const data = await response.json();
       if (current !== generation || disposed) return;
       detail = data;
-      if (data.is_active) {
+      if (data.is_active && data.stream !== false) {
         const source = new EventSource('/dashboard/stream/' + encodeURIComponent(id) + '?offset=' + streamOffset(data.buffered_text));
         liveStream = source;
         source.addEventListener('chunk', event => {
@@ -75,7 +82,11 @@
         connected = true;
         received = true;
         if (!selectedId && requests.length) select(requests[0].request_id, false);
-        else if (!loading && needsDetailRefresh(detail, requests)) loadDetail();
+        else if (!loading && !retryTimer && needsDetailRefresh(detail, requests)) loadDetail();
+        else if (detail?.is_active) {
+          const active = requests.find(request => request.request_id === detail.request_id && request.is_active);
+          if (active?.timeline) detail.timeline = active.timeline;
+        }
       } catch { connected = false; }
     };
     list.onerror = () => { connected = false; };
@@ -112,7 +123,7 @@
         {#if items.length}<section class="request-group"><h4 class="request-group-title">{title} ({items.length})</h4>
           {#each items as request (request.request_id)}
             <button class="request-row" class:request-row-active={request.is_active} class:active={selectedId === request.request_id} aria-pressed={selectedId === request.request_id} data-request-id={request.request_id} onclick={() => select(request.request_id)}>
-              <span class="request-main"><span class="request-title"><span class="status-dot" class:streaming={request.is_active} class:error={!!request.error} class:idle={!request.is_active && !request.error}></span><span class="request-id">{request.request_id}</span><span class="badge" class:badge-active={request.is_active} class:badge-err={!!request.error} class:badge-ok={!request.is_active && !request.error}>{request.is_active ? 'streaming' : request.error ? 'error' : 'ok'}</span></span><span class="request-model">{request.model}</span></span>
+              <span class="request-main"><span class="request-title"><span class="status-dot" class:streaming={request.is_active} class:error={!!request.error} class:idle={!request.is_active && !request.error}></span><span class="request-id">{request.request_id}</span><span class="badge" class:badge-active={request.is_active} class:badge-err={!!request.error} class:badge-ok={!request.is_active && !request.error}>{request.is_active ? request.stream === false ? 'active' : 'streaming' : request.error ? 'error' : 'ok'}</span></span><span class="request-model">{request.model}</span></span>
               <span class="request-metrics"><span>{request.is_active ? request.elapsed_s + 's' : request.duration_ms + 'ms'}</span><span>{request.input_tokens != null || request.output_tokens != null ? (request.input_tokens || 0) + (request.output_tokens || 0) + 't' : '-'}</span></span>
             </button>
           {/each}

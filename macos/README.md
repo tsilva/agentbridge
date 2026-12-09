@@ -48,3 +48,15 @@ Mutable data stays outside the application bundle:
 ~/.config/agentbridge/.env
 ~/.config/agentbridge/logs/
 ```
+
+The bundled Python backend is separate from a `uv tool` or other standalone CLI
+installation. A CLI update does not refresh the application's embedded backend,
+even when both display the same version. Check the actual listener and packaged
+artifact when an API documented by the CLI returns 404 from the app. Test a
+candidate with synthetic credentials, verify dependency compatibility and its
+signature, then preserve configuration and wait for idle before local maintenance.
+See the repository's dashboard-audit skill for rollback and installed verification.
+
+## License
+
+[MIT License](../LICENSE).

@@ -57,3 +57,7 @@ logs/
 .build/
 .swiftpm/
 _build_info.py
+/INBOX.md
+/.local/repo-inbox/
+
+/.internal/

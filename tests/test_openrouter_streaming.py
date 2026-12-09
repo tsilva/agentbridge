@@ -24,7 +24,7 @@ async def test_openrouter_stream_identity_matches_header_and_log(
 ):
     monkeypatch.setenv("AGENTBRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("LOG_DIR", str(tmp_path))
-    monkeypatch.setenv("OPENROUTER_DEFAULT_MODEL", "deepseek/deepseek-v4.1-flash")
+    monkeypatch.setenv("OPENROUTER_DEFAULT_MODEL", "deepseek/deepseek-v4.1-flash-1017")
     if tool_call:
         deltas = [
             {
@@ -56,7 +56,7 @@ async def test_openrouter_stream_identity_matches_header_and_log(
     upstream.append({**identity, "choices": [], "usage": usage})
 
     async def fake_stream(payload):
-        assert payload["model"] == "deepseek/deepseek-v4.1-flash"
+        assert payload["model"] == "deepseek/deepseek-v4.1-flash-1017"
         assert payload["stream"] is True
         for chunk in deepcopy(upstream):
             yield chunk

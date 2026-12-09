@@ -28,7 +28,9 @@ class TestMakeOptions:
         opts = make_options("opus")
         assert opts.model == "opus"
         assert opts.max_turns == 1
-        assert opts.setting_sources is None
+        assert opts.setting_sources == []
+        assert opts.mcp_servers == {}
+        assert opts.strict_mcp_config is True
         assert opts.tools == []
 
     def test_make_options_sonnet(self):
@@ -56,6 +58,16 @@ class TestMakeOptions:
         monkeypatch.setenv("CLAUDE_BIN", "/opt/homebrew/bin/claude")
         opts = make_options("opus")
         assert str(opts.cli_path) == "/opt/homebrew/bin/claude"
+
+    def test_claude_launch_explicitly_excludes_settings_and_external_mcp(self):
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        options = make_options("sonnet")
+        options.cli_path = "/bin/claude"
+        command = SubprocessCLITransport("hello", options)._build_command()
+        assert "--setting-sources=" in command
+        assert "--strict-mcp-config" in command
+        assert ("--tools", "") in list(zip(command, command[1:]))
 
 class TestClientPoolInit:
     """Tests for ClientPool initialization."""
