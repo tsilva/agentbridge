@@ -428,7 +428,7 @@ checks. Missing routes or authentication failures must not trigger direct-provid
 or raw-credential fallback. Existing configurations and provider isolation must
 survive local maintenance. The dependency lock and security floors cover the
 runtime and audit tooling; validate the installed environment as well as the
-candidate, while preserving the seven-day package-age policy.
+candidate, while preserving the 24-hour package-age policy.
 
 ## License
 

@@ -70,7 +70,7 @@ select = ["E", "F", "I"]
 
 [tool.uv]
 required-version = "==0.11.13"
-exclude-newer = "7 days"
+exclude-newer = "24 hours"
 constraint-dependencies = [
   "anyio>=4.14.2",
   "certifi>=2026.10.18",
