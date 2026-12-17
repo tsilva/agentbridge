@@ -82,12 +82,12 @@ Every request requires a model with one of these provider namespaces:
 | --- | --- |
 | `claudecode/<model>` | Claude Code: `opus`, `sonnet`, `haiku`, or a Claude slug containing one of those names |
 | `codex/<model>` | Model ID passed directly to Codex CLI |
-| `openrouter/default` | User's OpenRouter default; DeepSeek V4.1 Flash unless overridden |
+| `openrouter/default` | User's OpenRouter default; DeepSeek V4.1 Flash 1017 unless overridden |
 | `openrouter/<provider>/<model>` | Provider and model ID passed to the official OpenRouter Python SDK |
 
 The dashboard chat defaults to `codex/gpt-6.1-sol`. Set `AGENTBRIDGE_DEFAULT_MODEL`
 in your user configuration to choose another default for new chats, such as
-`openrouter/default`. That alias uses `deepseek/deepseek-v4.1-flash` unless
+`openrouter/default`. That alias uses `deepseek/deepseek-v4.1-flash-1017` unless
 `OPENROUTER_DEFAULT_MODEL` is set to another upstream model. An explicit model in
 an API request always selects that provider and model. A previously selected model
 is restored when returning to an existing chat. Monitor error cards use Refresh
@@ -115,6 +115,11 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+When Codex reports prompt-cache usage, chat completions and the final streaming
+chunk include `usage.prompt_tokens_details.cached_tokens`. Saved session logs
+include the same count as `usage.cached_input_tokens`. Cached tokens are already
+included in the prompt total. A missing field means Codex did not report it.
+
 Codex can also edit one PNG, JPEG, or WebP reference through the image route.
 The request returns one base64-encoded image without saving session logs.
 Run this example from a repository checkout using the included sample image:
@@ -128,6 +133,13 @@ curl http://localhost:8082/api/v1/images \
 
 `GET /api/v1/capabilities` reports whether the local Codex CLI is available,
 authenticated, and supports the strict image and JSON-schema profiles.
+
+`GET /api/v1/codex/model-limits?model=codex/gpt-6.2-sol` reports the
+effective context window and auto-compaction threshold for the installed
+Codex app-server route. It uses the runtime model catalog and resolved
+configuration, including context overrides and catalog caps. Unknown or
+unavailable native metadata returns an error. The public API model maximum
+is a separate value.
 
 ## Commands
 
@@ -148,7 +160,7 @@ uv lock --check                                         # verify the lockfile
 uv build                                                # build wheel and source distribution
 ```
 
-## Notes
+## Routes and runtime behavior
 
 - The server listens on `127.0.0.1:8082` by default and accepts any placeholder client API key.
 - Public routes include `POST /api/v1/chat/completions`, `POST /api/v1/images`, `POST /api/v1/embeddings`, `GET /api/v1/models`, `GET /api/v1/capabilities`, `GET /health`, `/dashboard`, and `/dashboard/chat`.
@@ -156,11 +168,139 @@ uv build                                                # build wheel and source
 - Dashboard data comes from `GET /dashboard/config`, `GET /dashboard/pool`, and `GET /dashboard/request/{request_id}` as JSON. `/dashboard/requests` and `/dashboard/pool/stream` send JSON SSE events. Log and attachment downloads keep their existing routes.
 - Monitor live text uses `GET /dashboard/stream/{request_id}`. Its optional `offset` counts already-rendered Unicode code points; buffered text after that offset is replayed before new chunks.
 - `GET /health` includes safe operator status used by the menu-bar app: version, start time, uptime, configured workers, active requests, and pool state when initialized.
-- Claude clients are created lazily, reused by model, and capped by the worker count. Claude sessions do not load filesystem settings and run with built-in tools disabled.
-- Codex runs one ephemeral `codex exec` process per request in a temporary directory with read-only sandboxing, no approvals, and project rules ignored. Multimodal structured-output calls also ignore user config and disable execution and image-generation tools. Native image calls use the same strict profile, keep execution disabled, and enable the image-generation capability needed for the edit.
+- Claude clients are created lazily, reused by model, and capped by the worker count. Their launches explicitly exclude user/project/local settings, use strict empty MCP configuration, and disable built-in tools. Global, project and plugin MCP servers are unavailable inside the bridge; their normal configuration remains unchanged.
+- Codex chat completions run one ephemeral `codex exec` process per request in a temporary directory with read-only sandboxing, no approvals, and user configuration and project rules ignored. Every chat request disables shell execution, web search, browser/computer access, apps, plugins, MCP servers and image generation. Function calls remain caller-executed through prompted JSON. Native image calls retain these restrictions and enable only the image-generation capability needed for the edit.
 - Claude and Codex function calls are represented through prompted JSON; OpenRouter tool calls pass through its SDK. Session logs and extracted image or PDF attachments are saved under `~/.config/agentbridge/logs/sessions` by default.
+- Each call's `tools` list is authoritative: omitted/empty tools produce no function calls, and named function responses must match a supplied definition. Codex chat rejects unexpected native tool activity on every request, including streams, regardless of structured-output mode. Unknown runtime tool types fail closed. The explicit native image endpoint permits image generation only; a chat tool with that name does not enable the built-in capability.
 - Streaming provider failures emit an OpenAI-shaped `error` object as an SSE `data` event before `[DONE]`; they are not returned as assistant message text.
 - Set `store: false` on chat requests to suppress session-log artifacts. The native image route requires `store: false`, accepts data URLs only, validates both rasters, locates the result from the structured Codex thread ID, and removes that thread's generated-image directory after the request.
+
+### Experimental caller-executed tools
+
+`POST /api/v1/agent/runs` runs one ephemeral Codex app-server thread and turn with
+native dynamic tools. This opt-in endpoint is separate from chat completions;
+existing prompted-JSON tool behavior remains compatible. It requires a Codex CLI
+with the experimental `dynamicTools` / `item/tool/call` protocol (pilot tested with
+0.159.2). Tool results can include actual images in the same agent context.
+
+This endpoint disables configured MCP servers only in its child process and
+checks the resolved configuration before starting a thread. If an inherited
+server remains enabled, the run fails before model execution. Empty MCP tables
+alone do not remove servers from merged Codex configuration. Caller-supplied
+dynamic tools remain available; global tools, skills and plugins are not edited.
+Every execution callback is checked against that run's exact supplied tool names
+before forwarding. Namespaced, undeclared, built-in and unknown tool activity is
+rejected at the bridge; no callback is sent for a rejected call.
+
+Send `model` (a `codex/` model), `reasoning_effort`, `instructions`, `input`, an
+OpenAI-style `tools` array, a final `output_schema`, and
+`tool_executor: {"url": "http://127.0.0.1:PORT/tool-calls", "token": "RUN_TOKEN"}`.
+The executor must use an explicit loopback IP and port. AgentBridge sends a bearer
+token and `{run_id, call_id, tool, arguments}` to that URL for each native call.
+The caller executes only the tools it supplied and returns:
+
+```json
+{
+  "success": true,
+  "contentItems": [
+    {"type": "inputText", "text": "Image metadata or another tool result"},
+    {"type": "inputImage", "imageUrl": "data:image/png;base64,..."}
+  ]
+}
+```
+
+Image results accept inline PNG or JPEG data URLs; redirects are not followed.
+The response contains `id`, `model`, `reasoning_effort`, parsed final `output`,
+tool-call metadata without image payloads, `usage`, and `elapsed_seconds`.
+The caller owns resource persistence and resolves resource IDs in the final output.
+Runs do not persist AgentBridge session logs or callback credentials. They share
+the Codex worker limit, default to 30 tool calls and 1,200 seconds, and accept
+`max_tool_calls` (1–100) and `timeout_seconds` (30–3,600). Timeout and cancellation
+terminate the app-server process group; incomplete runs return an error. Shell,
+image generation, apps, plugins, and agent delegation are disabled, and calls
+outside the run's tool definitions are rejected. This pilot does not yet expose
+streaming, reconnect, or durable resume; the caller should retain its own inputs,
+tool artifacts, and response for review.
+
+### Experimental Codex batch runs
+
+`POST /api/v1/agent/batch-runs` is an opt-in text endpoint for independent prompts
+that share a large source. Send a `codex/` model, explicit `reasoning_effort`,
+`instructions`, `shared_context`, and 1–16 `batches` with unique `id` and `prompt`
+fields. Optionally set `timeout_seconds` (30–1,200, default 600) and
+`parallelism` (1–4, default 1). The gateway reserves up to that many configured
+Codex worker slots for the job. It returns results in request order. A client
+can supply `minimum_context_window` in tokens to verify the native model budget
+on the single translation turn or on the warm-up before AgentBridge forks.
+
+For one batch, AgentBridge sends the shared context followed by the batch prompt
+in one model turn. For multiple batches, it sends the shared context in a warm-up
+turn and asks for `READY`. It then runs independent prediction-mode forks in
+overlapping waves. Each fork receives its own prompt and the shared context.
+A supported Codex CLI needs an in-memory thread store and prediction-mode forks
+(tested with 0.170.0). Runs are tool-free and share the Codex worker limit.
+The parent exists only within the job process and AgentBridge saves no session
+log. Timeout, cancellation, and client disconnect terminate that process group.
+
+The response includes `warmup`, ordered `batches`, aggregate `usage`, and
+`elapsed_seconds`. `warmup` is null for a single batch. Each stage reports text,
+time, and its own input, cached input,
+cache-write input, output, and reasoning-output token counts when available.
+Cached and cache-write tokens are included in input. Missing counts are null.
+An incomplete turn is marked failed. Job, timeout, and isolation errors
+return an HTTP error. The fork preserves the shared context and cache-routing
+identity, and the provider determines actual cache hits.
+
+### Request timelines and OTLP export
+
+Open a chat completion or caller-executed Codex run in Monitor to see its
+timeline. The timeline shows provider capacity or startup waits where applicable,
+provider execution, first streamed text, tool callback durations for Codex runs,
+and the final outcome. Chat timelines follow session-log retention. Chat requests
+with `store: false` are visible only while active and are excluded from export.
+The last 20 completed Codex agent runs are held in memory with timeline metadata
+only, including failed and cancelled runs.
+
+OTLP export is off by default. To enable per-request LangSmith export, set the
+flag and configure a JSON map from approved tracing project UUIDs to their full
+OTLP/HTTP endpoints before starting AgentBridge. Each project has its own
+endpoint and export queue.
+
+```sh
+export AGENTBRIDGE_OTLP_ENABLED=true
+export AGENTBRIDGE_OTLP_PROJECTS='{"018fbe96-6f06-7c16-89c9-3680e8a3aef0":"http://127.0.0.1:4318/v1/traces"}'
+```
+
+Clients opt in by sending `X-LangSmith-Project-Id` on
+`POST /api/v1/chat/completions` or `POST /api/v1/agent/runs`. For an OpenAI
+SDK request, pass it in `extra_headers`.
+
+```http
+X-LangSmith-Project-Id: 018fbe96-6f06-7c16-89c9-3680e8a3aef0
+```
+
+Omitting the header keeps the request local. A malformed or unconfigured
+project ID returns HTTP 400. Chat requests with `store: false` always skip
+export, even with a project ID.
+
+Configure a broker or OpenTelemetry Collector to attach the LangSmith
+credential and routing headers for each endpoint. An agent-based workspace
+uses the registered agent ID and environment. A project-based workspace uses
+the project name in `Langsmith-Project`. The request header selects an approved
+endpoint by its project UUID. See [LangSmith's OTLP routing instructions](https://docs.langchain.com/langsmith/trace-with-opentelemetry#trace-a-non-langchain-agent).
+Use HTTPS for remote endpoints. Plain HTTP is accepted for loopback endpoints.
+If migrating from single-endpoint export, replace `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+with the project map and remove `OTEL_EXPORTER_OTLP_TRACES_HEADERS` and
+`OTEL_EXPORTER_OTLP_HEADERS` from the AgentBridge environment.
+
+Exported spans include the request ID, timings, outcomes, provider, model, and
+token counts when the provider reports them. Prompts, completions, attachments,
+tool names and payloads, and raw errors stay out of export. An incoming W3C
+`traceparent` can join the caller's trace and honor its sampling decision.
+Monitor shows a **Copy Trace ID** button when the SDK records a span. The
+exporter batches spans in the background.
+
+### Configuration
 
 Configuration lives in `~/.config/agentbridge/.env`. Process environment
 variables take precedence. CLI flags override the configured port and worker
@@ -180,11 +320,14 @@ environment inherited by Claude and Codex subprocesses.
 | `LOG_DIR` | Moves session logs from the configuration directory's `logs/sessions/` |
 | `MAX_LOG_FILES` | Retains up to `1000` JSON session logs |
 | `OPENROUTER_API_KEY` | Required for OpenRouter requests |
-| `OPENROUTER_DEFAULT_MODEL` | Upstream model for `openrouter/default`; defaults to `deepseek/deepseek-v4.1-flash` |
+| `OPENROUTER_DEFAULT_MODEL` | Upstream model for `openrouter/default`; defaults to `deepseek/deepseek-v4.1-flash-1017` |
 | `AGENTBRIDGE_DEFAULT_MODEL` | Model selected for new dashboard chats; defaults to `codex/gpt-6.1-sol` |
 | `OPENROUTER_PROXY_URL` | Optional HTTP/HTTPS forward proxy URL for OpenRouter only; supports proxy authentication in the URL |
 | `OPENROUTER_CA_FILE` | Optional PEM CA certificate file to trust in addition to system certificates for OpenRouter only; supports `~` |
 | `OPENROUTER_SITE_URL`, `OPENROUTER_APP_NAME` | Optional OpenRouter attribution; app name defaults to `agentbridge` |
+| `AGENTBRIDGE_OTLP_ENABLED` | Off by default. Set to `true` to enable per-request metadata-only trace export |
+| `AGENTBRIDGE_OTLP_PROJECTS` | JSON map from LangSmith project UUIDs to distinct full OTLP/HTTP traces endpoints |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Optional OTLP/HTTP export timeout in seconds |
 
 ### OpenRouter through a proxy
 
@@ -221,7 +364,7 @@ PyPI API token is required. GitHub Releases contain the Python distributions
 plus an ad-hoc-signed arm64 macOS DMG and SHA-256 checksum. The DMG is not
 Apple-notarized and requires no Apple Developer credentials. Release
 and validation builds run in GitHub Actions, including Python package audits
-and macOS application checks. `$build-release` prepares version metadata locally
+and macOS application checks. `$agentbridge_build-release` prepares version metadata locally
 and monitors Actions; it does not require a local application build. A manual
 dispatch with `publish=false` and `attach_macos=false` builds both artifact sets
 without publishing them. Releases
@@ -231,10 +374,6 @@ distribution name.
 ## Architecture
 
 ![AgentBridge architecture diagram](https://raw.githubusercontent.com/tsilva/agentbridge/main/architecture.png)
-
-## License
-
-[MIT](https://github.com/tsilva/agentbridge/blob/main/LICENSE)
 
 ## Application gateway
 
@@ -258,3 +397,20 @@ Every upstream operation honors `OPENROUTER_PROXY_URL`, `OPENROUTER_CA_FILE`,
 and the configured timeout. Forward proxies must authorize the added API paths.
 Remote applications must configure a reachable AgentBridge deployment; loopback
 URLs refer to the application host itself.
+
+
+Agent Vault clients require the installed gateway to expose the metadata and
+embedding routes above; source support alone does not update a running instance.
+The macOS companion embeds its own Python backend. Updating the standalone CLI
+does not update an already installed macOS app; verify the process serving the
+configured port when a supported route unexpectedly returns 404.
+Test proxy forwarding with synthetic credentials before bounded live metadata
+checks. Missing routes or authentication failures must not trigger direct-provider
+or raw-credential fallback. Existing configurations and provider isolation must
+survive local maintenance. The dependency lock and security floors cover the
+runtime and audit tooling; validate the installed environment as well as the
+candidate, while preserving the 24-hour package-age policy.
+
+## License
+
+[MIT](https://github.com/tsilva/agentbridge/blob/main/LICENSE)
