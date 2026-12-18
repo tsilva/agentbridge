@@ -4,21 +4,27 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 
+from .attribution import project_metadata
 from .config import default_chat_model, session_log_dir
 from .models import available_models
 from .tracing import RequestTrace
 
 logger = logging.getLogger(__name__)
-_REQUEST_ID_PATTERN = re.compile(r"(?:chatcmpl-[a-f0-9]{8,32}|agentrun-[a-f0-9]{32})")
+_REQUEST_ID_PATTERN = re.compile(
+    r"(?:chatcmpl-[a-f0-9]{8,32}|agentrun-[a-f0-9]{32}|(?:img|embed|batch)-[a-f0-9]{12})"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -35,6 +41,7 @@ class _ActiveRequest:
         "messages",
         "buffered_text",
         "trace",
+        "metadata",
         "_subscribers",
     )
 
@@ -44,6 +51,7 @@ class _ActiveRequest:
         model: str,
         messages: list[dict] | None = None,
         trace: RequestTrace | None = None,
+        metadata: dict | None = None,
     ):
         self.request_id = request_id
         self.model = model
@@ -51,18 +59,21 @@ class _ActiveRequest:
         self.messages = messages or []
         self.buffered_text = ""
         self.trace = trace
+        self.metadata = trace.dashboard if trace else metadata or {}
         self._subscribers: list[asyncio.Queue] = []
 
     def to_dict(self) -> dict:
+        live_only = self.request_id.startswith(("batch-", "img-", "embed-"))
         return {
             "request_id": self.request_id,
             "model": self.model,
+            "dashboard": dict(self.metadata),
             "elapsed_s": round(time.monotonic() - self.start_time, 2),
             "messages": self.messages,
             "buffered_text": self.buffered_text,
             "timeline": self.trace.snapshot() if self.trace else None,
-            "stream": self.trace.stream if self.trace else True,
-            "has_log": not self.trace or self.trace.operation == "chat",
+            "stream": self.trace.stream if self.trace else not live_only,
+            "has_log": self.trace.operation == "chat" if self.trace else not live_only,
         }
 
 
@@ -105,20 +116,48 @@ class DashboardState:
         model: str,
         messages: list[dict] | None = None,
         trace: RequestTrace | None = None,
+        metadata: dict | None = None,
     ) -> None:
         self._active[request_id] = _ActiveRequest(
             request_id,
             model,
             messages=messages,
             trace=trace,
+            metadata=metadata,
         )
         self._notify()
+
+    @asynccontextmanager
+    async def live_request(
+        self, http_request: Request | None, model: str, operation: str,
+        *, requested_model: str | None = None, request_id: str | None = None,
+    ):
+        """Show the operation and project only while a private request runs."""
+        prefix = {"Batch": "batch", "Embedding": "embed", "Image": "img"}[operation]
+        request_id = request_id or f"{prefix}-{uuid4().hex[:12]}"
+        metadata = await project_metadata(http_request)
+        metadata["operation"] = operation
+        if requested_model and requested_model != model:
+            metadata["requested_model"] = requested_model
+        self.request_started(
+            request_id, model, metadata=metadata,
+            messages=[{"role": "user", "content": "[image generation request]"}]
+            if operation == "Image" else [],
+        )
+        try:
+            yield
+        except BaseException as exc:
+            self.request_errored(request_id, type(exc).__name__)
+            raise
+        else:
+            self.request_completed(request_id)
 
     def retain_run(self, trace: RequestTrace, model: str) -> None:
         """Keep a bounded, metadata-only Monitor history for ephemeral agent runs."""
         self.recent_runs.appendleft({
             "request_id": trace.request_id,
             "model": model,
+            "dashboard": dict(trace.dashboard),
             "timestamp": datetime.fromtimestamp(trace.started_at / 1e9, timezone.utc).isoformat(
                 timespec="milliseconds"
             ),
@@ -290,6 +329,66 @@ def _get_recent_logs(limit: int = 20) -> list[dict]:
     return results
 
 
+def _summary(log: dict) -> dict:
+    """Bound the list payload. Messages, responses and tracebacks stay in detail."""
+    def fields(key: str) -> dict:
+        return log[key] if isinstance(log.get(key), dict) else {}
+
+    messages = log.get("messages") or []
+    prompt = next((msg.get("content") for msg in reversed(messages)
+                   if isinstance(msg, dict) and msg.get("role") == "user"), "")
+    files = log.get("attachments") or []
+    if not prompt and files and isinstance(files[0], dict):
+        prompt = files[0].get("filename")
+    timeline = fields("timeline").get("entries") or []
+    cancelled = any(isinstance(row, dict) and row.get("stage") == "finished"
+                    and row.get("outcome") == "cancelled" for row in timeline)
+    usage = fields("usage")
+    return {
+        "request_id": log["request_id"],
+        "model": log.get("model"),
+        "dashboard": fields("dashboard"),
+        "timestamp": log.get("timestamp"),
+        "duration_ms": fields("timing").get("duration_ms", log.get("duration_ms")),
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "cached_input_tokens": usage.get("cached_input_tokens"),
+        "error": str(log["error"])[:240] if log.get("error") else None,
+        "cancelled": cancelled,
+        "preview": str(prompt or "").strip()[:512],
+    }
+
+
+class History:
+    """Cache only summaries of saved requests, shared by connected dashboards."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache: dict[Path, tuple[int, dict]] = {}
+
+    def read(self) -> dict[str, dict]:
+        with self.lock:
+            current = {}
+            rows = {}
+            for path in session_log_dir().glob("*.json"):
+                try:
+                    if path.is_symlink() or not _REQUEST_ID_PATTERN.fullmatch(path.stem):
+                        continue
+                    modified = path.stat().st_mtime_ns
+                    stamp, row = self.cache.get(path, (None, None))
+                    if stamp != modified:
+                        log = _parse_log_file(path)
+                        if log is None or log["request_id"] != path.stem:
+                            continue
+                        row = _summary(log)
+                    current[path] = (modified, row)
+                    rows[path.stem] = row
+                except (OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+            self.cache = current
+            return rows
+
+
 # ---------------------------------------------------------------------------
 # Router factory
 # ---------------------------------------------------------------------------
@@ -297,6 +396,10 @@ def _get_recent_logs(limit: int = 20) -> list[dict]:
 def create_dashboard_router(
     state: DashboardState,
     pool_status_fn: Callable[[], dict],
+    *,
+    capacity_fn: Callable[[], dict] | None = None,
+    alias_targets_fn: Callable | None = None,
+    retention: int | None = None,
 ) -> APIRouter:
     """Create and return a dashboard APIRouter.
 
@@ -326,6 +429,7 @@ def create_dashboard_router(
         return _brand_asset_response(Path(request.url.path).name)
 
     @router.get("/dashboard", include_in_schema=False)
+    @router.get("/dashboard/insights", include_in_schema=False)
     @router.get("/dashboard/chat", include_in_schema=False)
     async def dashboard_page():
         """Serve the packaged Svelte application at both dashboard URLs."""
@@ -351,6 +455,42 @@ def create_dashboard_router(
         """Model choices and the configured default for the Svelte chat."""
         return {"available_models": available_models(), "default_model": default_chat_model()}
 
+    @router.get("/dashboard/aliases")
+    async def dashboard_aliases():
+        return await alias_targets_fn() if alias_targets_fn else {}
+
+    history = History()
+
+    @router.get("/dashboard/history")
+    async def dashboard_history(request: Request):
+        """Send a snapshot on connect, then only changed rows and removals."""
+        async def events():
+            previous = None
+            while not await request.is_disconnected():
+                rows = await asyncio.to_thread(history.read)
+                at_limit = retention is not None and len(rows) >= retention
+                for run in state.recent_runs:
+                    rows[run["request_id"]] = _summary(run)
+                for active in state.get_active_requests():
+                    rows[active["request_id"]] = {
+                        **_summary(active), "is_active": True, "stream": active["stream"],
+                        "elapsed_s": active["elapsed_s"], "timeline": active["timeline"],
+                    }
+                payload = {
+                    "reset": previous is None,
+                    "at_limit": at_limit,
+                    "rows": [row for key, row in rows.items()
+                             if previous is None or previous.get(key) is not row],
+                    "removed": list((previous or {}).keys() - rows.keys()),
+                    "capacity": capacity_fn() if capacity_fn else pool_status_fn(),
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+                previous = rows
+                await state.wait_for_change()
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
     @router.get("/dashboard/pool")
     async def dashboard_pool():
         """Return pool capacity as JSON."""
@@ -368,6 +508,8 @@ def create_dashboard_router(
                         break
                     status = pool_status_fn()
                     payload = {"size": status.get("size", 0), "in_use": status.get("in_use", 0)}
+                    if capacity_fn:
+                        payload.update(capacity_fn())
                     yield f"event: message\ndata: {json.dumps(payload)}\n\n"
                     await state.wait_for_pool_change(timeout=5.0)
             except asyncio.CancelledError:
@@ -450,6 +592,7 @@ def create_dashboard_router(
             return {
                 "request_id": request_id,
                 "model": active["model"],
+                "dashboard": active["dashboard"],
                 "timestamp": "",
                 "duration_ms": int(active["elapsed_s"] * 1000),
                 "input_tokens": None,
@@ -482,6 +625,9 @@ def create_dashboard_router(
         return {
             "request_id": parsed.get("request_id", request_id),
             "model": parsed.get("model"),
+            "dashboard": parsed.get("dashboard", {}),
+            "parameters": parsed.get("parameters", {}),
+            "cached_input_tokens": usage.get("cached_input_tokens"),
             "timestamp": parsed.get("timestamp", ""),
             "duration_ms": timing.get("duration_ms", 0),
             "input_tokens": usage.get("input_tokens"),

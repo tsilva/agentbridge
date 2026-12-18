@@ -80,12 +80,44 @@ Every request requires a model with one of these provider namespaces:
 
 | Model format | Backend |
 | --- | --- |
-| `claudecode/<model>` | Claude Code: `opus`, `sonnet`, `haiku`, or a Claude slug containing one of those names |
-| `codex/<model>` | Model ID passed directly to Codex CLI |
+| `claudecode/<model>` | Claude Code: `fable`, `opus`, `sonnet`, `haiku`, or a Claude slug containing one of those names |
+| `codex/<model>` | Codex model ID or a family alias |
 | `openrouter/default` | User's OpenRouter default; DeepSeek V4.1 Flash 1017 unless overridden |
 | `openrouter/<provider>/<model>` | Provider and model ID passed to the official OpenRouter Python SDK |
 
-The dashboard chat defaults to `codex/gpt-6.1-sol`. Set `AGENTBRIDGE_DEFAULT_MODEL`
+### Latest model aliases
+
+New chats default to `codex/latest-sol`. Clients can follow another family by
+sending an alias such as `codex/latest-terra`, or pin a concrete model ID.
+
+| Provider | Family aliases |
+| --- | --- |
+| Codex | `codex/latest-astra`, `codex/latest-sol`, `codex/latest-terra`, `codex/latest-luna` |
+| Claude Code | `claudecode/latest-fable`, `claudecode/latest-opus`, `claudecode/latest-sonnet`, `claudecode/latest-haiku` |
+
+For each alias request, AgentBridge checks the configured Codex CLI's
+`debug models` catalog and selects the highest numeric version listed for that
+family. Hidden models and preview suffixes are excluded. Overlapping alias
+requests and dashboard previews share an in-progress lookup for the same
+CLI. Discovery gets up to 30 seconds per attempt and one retry on failure.
+AgentBridge discards completed lookups, leaving catalog freshness to the CLI.
+The selected ID stays fixed for the request, including all
+batch turns. Responses and session logs use the concrete Codex ID. The model
+limits endpoint also returns it in `resolved_model`. A missing family returns
+404 and an unavailable catalog returns 503. Use an explicit Codex ID to pin
+a release.
+
+Claude Code aliases pass the native family name to the SDK, just like
+`claudecode/sonnet` passes `sonnet`. The installed Claude Code runtime and its
+configuration determine the version. Discovery in Chat and `GET /api/v1/models`
+does not guarantee that the current account has access.
+
+### Dashboard
+
+See [Monitor, Chat and Insights](#monitor-chat-and-insights) for live activity,
+automatic project detection and request history.
+
+New chats default to `codex/latest-sol`. Set `AGENTBRIDGE_DEFAULT_MODEL`
 in your user configuration to choose another default for new chats, such as
 `openrouter/default`. That alias uses `deepseek/deepseek-v4.1-flash-1017` unless
 `OPENROUTER_DEFAULT_MODEL` is set to another upstream model. An explicit model in
@@ -96,6 +128,8 @@ including after navigating away or reloading. Chat drafts are preserved within t
 session. Enter sends a message; Shift+Enter or Alt+Enter inserts a newline. Interrupted
 streams are recorded as cancelled requests in Monitor, and Codex subprocesses are stopped.
 Incomplete or malformed response streams show a retryable error and leave chat history unchanged.
+
+### Reasoning effort
 
 Codex chat defaults to low reasoning effort for `gpt-6-astra` and high for
 `gpt-6.1-sol`, `gpt-5.6-sol`, and `gpt-5.5`; requests can override this. Astra image generation
@@ -160,12 +194,109 @@ uv lock --check                                         # verify the lockfile
 uv build                                                # build wheel and source distribution
 ```
 
+## Monitor, Chat and Insights
+
+**Monitor** opens the last 24 hours. Use the time menu to change the range or
+select **All** to browse retained history. Failed rows show the error where
+a successful request would show its prompt preview. Select **Failed** for
+just those requests. All statuses, including cancelled and completed requests,
+are available under **Filters**.
+Use ⌘K or Ctrl+K to search request IDs, prompt previews (up to 512 characters),
+models, errors and labels. Filter settings live in the URL fragment. Review the
+search terms before sharing a link. Under **Sort and group requests**, choose **Newest**. **Group repeats** collapses consecutive
+matching previews with the same project, operation, model and status.
+Pause freezes the list while capacity and live request details keep updating.
+
+For direct IPv4 or IPv6 loopback requests, AgentBridge can match the TCP
+connection to a same-user process with `lsof` on macOS and Linux. It looks
+for the nearest Git checkout above the working directory. On macOS, it also
+recognizes project-specific Runvault launchd jobs. A local Runvault broker
+can identify a project from its access bundle. Concurrent lookups wait up to
+four seconds for a slot. If a socket or directory command times out or exits
+unsuccessfully, AgentBridge checks the connection again once. It leaves
+ambiguous owners unresolved and continues processing the request.
+Open **Technical details** to see how a request was identified. Labels are
+informational and must never be used for authorization.
+
+By default, detection uses no prompts, process arguments or environment
+variables. For local projects that share a relay, an optional
+`project-attribution.json` in the AgentBridge config directory can identify
+a known system template. For example, set `shared_callers` to
+`["my-relay"]` and `system_prefix_sha256` to an object mapping project
+names to lists of lowercase SHA-256 digests. Use
+`agentbridge.attribution.template_fingerprint(system)` to compute each digest
+locally from a reviewed template. It takes the first 160 characters, requires
+at least 128 after trimming, replaces standalone ISO dates with `YYYY-MM-DD`,
+and hashes the untrimmed UTF-8 prefix. Store only digests and labels in the file.
+Use distinct introductions and review the rules when templates change.
+
+This fallback applies only to saved local chats with no detected caller or a
+listed shared caller. It checks the leading system message's first text part.
+It skips user messages, attachments, forwarded requests, private operations
+and `store: false`. Conflicting matches preserve the detected caller, if any.
+Removing the file disables the fallback on the next request.
+
+Direct clients can override detection with optional HTTP headers.
+
+```http
+X-AgentBridge-Project: Docs
+X-AgentBridge-Operation: Summarize
+```
+
+Use short, non-sensitive labels. AgentBridge keeps up to 100 characters per label
+in local dashboard metadata. Requests without a project appear under **Unlabeled**.
+Batch, embedding and image requests show their project only while active.
+Their inputs are omitted from Monitor. Existing logs keep their original data. The metadata also records the original
+model alias and provider-reported model when available.
+
+The **Insights** chart groups request starts by time. Choose tokens, requests,
+median latency or failures. Hover or focus a bar for its interval and measurements.
+Select a bar or drag across bars to narrow the results. The chart keeps the full
+range visible. The selected interval controls the summary, rankings, costs and
+links to Monitor. Clear the selection to return to the whole range. When prior
+data is available, changes compare equal consecutive periods. Success changes
+use percentage points. Other changes use percentages and require a nonzero baseline.
+Success is the share of finished requests that completed successfully.
+Median latency uses finished requests with known durations. Token totals include
+reported usage only. Retention follows `MAX_LOG_FILES`. Requests with `store: false`
+leave no saved chat history. Recent agent runs have limited, in-memory metadata.
+
+Open a row to inspect token usage, messages, response or JSON. Expand **Technical details**
+for request IDs, model routing and the timeline. Use the left and right arrows to
+move between rows. The **More request actions** menu includes **Copy ID** and,
+when available, **Open Log** and **Copy as cURL**. The cURL command includes logged text
+and selected generation parameters without authentication headers. Review
+prompt content before pasting. **Open in Chat** creates a separate editable
+draft using the saved conversation through the last user message. Reattach
+binary files manually. Tools and custom request options are not reconstructed.
+
+**Chat** lets you search models, star favorites, edit the system prompt and
+set reasoning effort for Codex or supported OpenRouter models. Codex alias
+previews use the CLI catalog. Actual selection happens at dispatch. **Compare**
+sends two requests with the same messages, including attachments. Choose
+**Use this reply** to change the response used for follow-ups. To regenerate,
+select a model and choose **Retry** below the current reply. If you switch
+models, the button names the new target. **Copy reply** copies the original
+Markdown. Expand **Usage** for the requested and resolved model IDs, reported
+token counts and a link to inspect the request. Cached input is included in
+input tokens. Select the connection status to see worker and queue counts.
+
+Switch between **Models** and **Projects** to rank groups by usage, volume,
+failures, success rate, median latency or estimated cost. The arrow reverses the
+order. Usage and volume shares refer to the current selection. Select a row
+or the unlabeled request count to inspect those requests in Monitor.
+Reported OpenRouter costs take priority. For other requests with usage,
+**Set rates** or **Model rates** accepts local USD estimates per
+million input, cached input and output tokens. Rates apply to retained history
+in this browser. The priced count identifies coverage. Estimates exclude
+unpriced requests and do not represent subscription invoices.
+
 ## Routes and runtime behavior
 
 - The server listens on `127.0.0.1:8082` by default and accepts any placeholder client API key.
-- Public routes include `POST /api/v1/chat/completions`, `POST /api/v1/images`, `POST /api/v1/embeddings`, `GET /api/v1/models`, `GET /api/v1/capabilities`, `GET /health`, `/dashboard`, and `/dashboard/chat`.
+- Public routes include `POST /api/v1/chat/completions`, `POST /api/v1/images`, `POST /api/v1/embeddings`, `GET /api/v1/models`, `GET /api/v1/capabilities`, `GET /health`, `/dashboard`, `/dashboard/chat`, and `/dashboard/insights`.
 - The web dashboard uses Svelte 5 with Vite. Source lives in `frontend/`; compiled assets in `agentbridge/static/dashboard/` ship with the Python package. Node 22.12+ and pnpm 10 are needed only to change the frontend. After frontend edits, run the frontend checks and build, and include the regenerated assets in the same change. The macOS companion remains a native SwiftUI app.
-- Dashboard data comes from `GET /dashboard/config`, `GET /dashboard/pool`, and `GET /dashboard/request/{request_id}` as JSON. `/dashboard/requests` and `/dashboard/pool/stream` send JSON SSE events. Log and attachment downloads keep their existing routes.
+- Dashboard data comes from `GET /dashboard/config`, `GET /dashboard/aliases`, `GET /dashboard/pool`, and `GET /dashboard/request/{request_id}` as JSON. `/dashboard/history` sends a summary snapshot followed by changed rows and removals over SSE. `/dashboard/requests` and `/dashboard/pool/stream` send JSON SSE events. Log and attachment downloads keep their existing routes.
 - Monitor live text uses `GET /dashboard/stream/{request_id}`. Its optional `offset` counts already-rendered Unicode code points; buffered text after that offset is replayed before new chunks.
 - `GET /health` includes safe operator status used by the menu-bar app: version, start time, uptime, configured workers, active requests, and pool state when initialized.
 - Claude clients are created lazily, reused by model, and capped by the worker count. Their launches explicitly exclude user/project/local settings, use strict empty MCP configuration, and disable built-in tools. Global, project and plugin MCP servers are unavailable inside the bridge; their normal configuration remains unchanged.
@@ -321,7 +452,7 @@ environment inherited by Claude and Codex subprocesses.
 | `MAX_LOG_FILES` | Retains up to `1000` JSON session logs |
 | `OPENROUTER_API_KEY` | Required for OpenRouter requests |
 | `OPENROUTER_DEFAULT_MODEL` | Upstream model for `openrouter/default`; defaults to `deepseek/deepseek-v4.1-flash-1017` |
-| `AGENTBRIDGE_DEFAULT_MODEL` | Model selected for new dashboard chats; defaults to `codex/gpt-6.1-sol` |
+| `AGENTBRIDGE_DEFAULT_MODEL` | Shared default advertised first by `GET /api/v1/models` and selected for new dashboard chats. Defaults to `codex/latest-sol` |
 | `OPENROUTER_PROXY_URL` | Optional HTTP/HTTPS forward proxy URL for OpenRouter only; supports proxy authentication in the URL |
 | `OPENROUTER_CA_FILE` | Optional PEM CA certificate file to trust in addition to system certificates for OpenRouter only; supports `~` |
 | `OPENROUTER_SITE_URL`, `OPENROUTER_APP_NAME` | Optional OpenRouter attribution; app name defaults to `agentbridge` |

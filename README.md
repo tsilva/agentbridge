@@ -28,7 +28,9 @@ agentbridge
 
 Open [Chat](http://localhost:8082/dashboard/chat), choose `claudecode/sonnet` and send a short message. Look for the reply in Chat and the completed request in the [dashboard](http://localhost:8082/dashboard).
 
-For Codex, use an authenticated Codex CLI. For OpenRouter, configure `OPENROUTER_API_KEY` in `~/.config/agentbridge/.env`. Set `AGENTBRIDGE_DEFAULT_MODEL` to change the chat default.
+Use **Compare** in Chat to try two models with the same prompt. [Insights](http://localhost:8082/dashboard/insights) shows usage and latency by model and project. See the [dashboard guide](https://github.com/tsilva/agentbridge/blob/main/docs/agentbridge-guide.md#monitor-chat-and-insights) for automatic project detection, replay and cost estimates.
+
+For Codex, use an authenticated Codex CLI. For OpenRouter, configure `OPENROUTER_API_KEY` in `~/.config/agentbridge/.env`. New chats use `codex/latest-sol` by default. `GET /api/v1/models` lists the configured `default_model` first. Set `AGENTBRIDGE_DEFAULT_MODEL` to change it.
 
 The server listens on `127.0.0.1:8082` and accepts placeholder client keys. Keep it private. Chat logs and extracted attachments are saved under `~/.config/agentbridge/logs/sessions` by default. Set `store: false` on API requests to suppress chat logs.
 
@@ -41,6 +43,8 @@ curl http://localhost:8082/api/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"claudecode/sonnet","messages":[{"role":"user","content":"Hello!"}]}'
 ```
+
+Use [family aliases](docs/agentbridge-guide.md#latest-model-aliases) such as `codex/latest-terra` or `claudecode/latest-sonnet` to follow new versions without editing your client.
 
 ## Application gateway
 

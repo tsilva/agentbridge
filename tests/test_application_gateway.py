@@ -15,6 +15,25 @@ def client(monkeypatch, tmp_path):
     return TestClient(server.app)
 
 
+def test_embeddings_show_only_project_metadata_while_running(client):
+    async def forward(*_):
+        [row] = server.dashboard_state.get_active_requests()
+        assert row["dashboard"]["project"] == "sample"
+        assert row["dashboard"]["operation"] == "Embedding"
+        assert not row["messages"] and not row["has_log"] and not row["stream"]
+        assert "private input" not in repr(row)
+        return {"data": []}
+
+    with patch.object(server, "_openrouter_http_request", forward):
+        response = client.post(
+            "/api/v1/embeddings",
+            headers={"X-AgentBridge-Project": "sample"},
+            json={"model": "openrouter/vendor/embed", "input": "private input"},
+        )
+    assert response.status_code == 200
+    assert not server.dashboard_state.get_active_requests()
+
+
 def test_embeddings_strip_only_gateway_namespace(client):
     upstream = {"data": [{"embedding": [0.2, 0.5]}], "usage": {"prompt_tokens": 2}}
     forward = AsyncMock(return_value=upstream)

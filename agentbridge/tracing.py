@@ -145,6 +145,12 @@ class RequestTrace:
         self.request_id = request_id
         self.provider = provider
         self.model = model if _MODEL_ID.fullmatch(model) else None
+        # Local dashboard metadata only. Never include these labels in exported spans.
+        self.dashboard: dict = {}
+        if http_request is not None:
+            operation_label = http_request.headers.get("x-agentbridge-operation", "").strip()
+            if operation_label:
+                self.dashboard["operation"] = operation_label[:100]
         self.stream = stream
         self.started = time.monotonic_ns()
         self.started_at = time.time_ns()

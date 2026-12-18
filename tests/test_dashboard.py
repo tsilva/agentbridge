@@ -458,7 +458,8 @@ class TestDashboardChatPage:
     def test_default_model_is_available_and_selected(self, monkeypatch):
         monkeypatch.delenv("AGENTBRIDGE_DEFAULT_MODEL", raising=False)
         config = TestClient(_make_app()).get('/dashboard/config').json()
-        assert config['default_model'] == 'codex/gpt-6.1-sol'
+        assert config['default_model'] == 'codex/latest-sol'
+        assert config['available_models'][0]['slug'] == config['default_model']
         assert config['default_model'] in [model['slug'] for model in config['available_models']]
 
     @pytest.mark.parametrize("model", [
@@ -699,3 +700,75 @@ async def test_monitor_subscription_recovers_tokens_between_render_and_connect()
     state.chunk_received("request", "later\n")
     assert queue.get_nowait() == {"type": "chunk", "text": "later\n"}
     assert queue.empty()
+
+
+def test_saved_history_summaries_and_details(monkeypatch, tmp_path):
+    from agentbridge.dashboard import History
+
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    for i in range(25):
+        rid = f"chatcmpl-{i:012x}"
+        (tmp_path / f"{rid}.json").write_text(json.dumps({
+            "request_id": rid, "model": "codex/gpt-6.1-sol",
+            "messages": [{"role": "system", "content": "private instructions"},
+                         {"role": "user", "content": "hello" * 150}],
+            "response": "private response", "usage": {"cached_input_tokens": 0},
+            "dashboard": {"project": "test", "requested_model": "codex/latest-sol"},
+        }))
+    history = History()
+    rows = history.read()
+    assert len(rows) == 25
+    assert len(rows[rid]["preview"]) == 512
+    assert "private" not in json.dumps(rows)
+    assert rows[rid]["dashboard"]["project"] == "test"
+    assert history.read()[rid] is rows[rid]
+    client = TestClient(_make_app())
+    detail = client.get(f"/dashboard/request/{rid}").json()
+    assert detail["cached_input_tokens"] == 0
+    assert detail["dashboard"]["requested_model"] == "codex/latest-sol"
+    assert client.get("/dashboard/insights").content == client.get("/dashboard").content
+    (tmp_path / f"{rid}.json").unlink()
+    assert rid not in history.read()
+
+
+async def test_history_stream_deltas_and_removals(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    state = DashboardState()
+    state.wait_for_change = AsyncMock()
+    router = create_dashboard_router(state, lambda: {"size": 1, "in_use": 0}, retention=1)
+    handler = next(r.endpoint for r in router.routes if r.path == "/dashboard/history")
+    request = AsyncMock()
+    request.is_disconnected.return_value = False
+    stream = (await handler(request)).body_iterator
+
+    async def read():
+        return json.loads((await anext(stream)).removeprefix("data: "))
+
+    rid = "chatcmpl-feed0001"
+    path = tmp_path / f"{rid}.json"
+    path.write_text(json.dumps({"request_id": rid}))
+    initial = await read()
+    assert initial["reset"] and initial["at_limit"] and len(initial["rows"]) == 1
+    assert not (await read())["rows"]
+    state.request_started("chatcmpl-cafe0001", "codex/test")
+    assert (await read())["rows"][0]["is_active"]
+    path.unlink()
+    assert (await read())["removed"] == [rid]
+    await stream.aclose()
+
+
+async def test_slot_counts_recover_after_cancel():
+    from agentbridge.pool import WorkerSlots
+
+    slots = WorkerSlots(1)
+    async with slots:
+        waiting = asyncio.create_task(slots.acquire())
+        await asyncio.sleep(0)
+        assert slots.busy == slots.queued == 1
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert slots.queued == 0
+    assert slots.busy == 0

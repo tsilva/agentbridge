@@ -42,6 +42,28 @@ def make_options(model: str):
     )
 
 
+class WorkerSlots(asyncio.Semaphore):
+    """Expose capacity without inspecting asyncio's private wait queue."""
+
+    def __init__(self, size: int):
+        super().__init__(size)
+        self.busy = 0
+        self.queued = 0
+
+    async def acquire(self) -> bool:
+        self.queued += 1
+        try:
+            await super().acquire()
+            self.busy += 1
+            return True
+        finally:
+            self.queued -= 1
+
+    def release(self) -> None:
+        super().release()
+        self.busy -= 1
+
+
 class ClientPool:
     """Lazy reusable client pool with a hard concurrency limit.
 
@@ -66,7 +88,7 @@ class ClientPool:
         self._client_models: dict[ClaudeSDKClient, str] = {}  # client -> model
         self._available: list[ClaudeSDKClient] = []  # idle reusable clients
         self._lock = asyncio.Lock()
-        self._semaphore = asyncio.Semaphore(size)  # limits concurrent usage
+        self._semaphore = WorkerSlots(size)  # limits concurrent usage
         self._initialized = False
         self._in_use = 0
         self._acquire_timeout = int(os.environ.get("CLAUDE_TIMEOUT", 120))
@@ -131,6 +153,10 @@ class ClientPool:
             f"{tag} {action} | in_use={self._in_use} available={len(self._available)} "
             f"models={available_str}"
         )
+
+    @property
+    def queued(self) -> int:
+        return self._semaphore.queued
 
     def status(self) -> dict:
         """Return current pool status metrics."""

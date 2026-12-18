@@ -233,7 +233,7 @@ class TestMappingConsistency:
         assert "opus" in SIMPLE_NAMES
         assert "sonnet" in SIMPLE_NAMES
         assert "haiku" in SIMPLE_NAMES
-        assert len(SIMPLE_NAMES) == 3
+        assert SIMPLE_NAMES == {"fable", "opus", "sonnet", "haiku"}
 
     def test_available_models_have_slugs(self):
         """Available models list contains Claude and Codex entries."""
@@ -321,3 +321,14 @@ class TestWordBoundaryMatching:
         """Model name preceded by alpha characters does not match."""
         with pytest.raises(UnsupportedModelError):
             resolve_model("claudecode/myopus")
+
+
+@pytest.mark.parametrize("family", ["fable", "opus", "sonnet", "haiku"])
+def test_claude_latest_uses_native_family_alias(family):
+    assert resolve_model(f"claudecode/latest-{family}") == family
+
+
+@pytest.mark.parametrize("model", ["latest-terra", "codex/latest-opus", "claudecode/latest-sol"])
+def test_latest_alias_never_crosses_provider(model):
+    with pytest.raises(UnsupportedModelError):
+        resolve_model_request(model)

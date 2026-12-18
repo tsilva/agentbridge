@@ -14,7 +14,7 @@ export function parseSseEvent(buffer, onData) {
     return remainder;
 }
 
-export async function streamResponse(response, onDelta) {
+export async function streamResponse(response, onDelta, onMetadata) {
     var reader = response.body.getReader();
     var decoder = new TextDecoder();
     var buffer = "";
@@ -46,6 +46,7 @@ export async function streamResponse(response, onDelta) {
         if (!chunk || !Array.isArray(chunk.choices)) {
             throw streamError("Invalid streaming response.", "invalid_stream");
         }
+        if (onMetadata) onMetadata(chunk);
         var choice = chunk.choices[0];
         var delta = choice && choice.delta && choice.delta.content;
         if (delta !== undefined && delta !== null && typeof delta !== "string") {

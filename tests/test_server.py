@@ -1481,3 +1481,117 @@ async def test_ordinary_codex_stream_stops_on_undeclared_tool_before_emitting_co
     assert any('"error"' in chunk for chunk in chunks)
     assert not any("SHOULD_NOT_BE_RETURNED" in chunk for chunk in chunks)
     assert process.returncode is not None
+
+
+def test_latest_models_discoverable_without_launching_a_cli(test_client):
+    aliases = {
+        f"{provider}/latest-{family}"
+        for provider, families in [
+            ("codex", ["astra", "sol", "terra", "luna"]),
+            ("claudecode", ["fable", "opus", "sonnet", "haiku"]),
+        ]
+        for family in families
+    }
+    with patch("agentbridge.codex_catalog.load_catalog") as load:
+        models = test_client.get("/api/v1/models").json()["data"]
+        config = test_client.get("/dashboard/config").json()
+    assert aliases <= {item["id"] for item in models}
+    assert aliases <= {item["slug"] for item in config["available_models"]}
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_latest_codex_resolves_once_before_dispatch(test_client, stream):
+    catalog = [
+        {"slug": slug, "visibility": "list"}
+        for slug in ["gpt-6-terra", "gpt-6.10-terra", "gpt-6.9-terra", "gpt-7-astra",
+                     "gpt-7-terra-preview", "gpt-7-beta-terra"]
+    ] + [{"slug": "gpt-8-terra", "visibility": "hide"}]
+    dispatched = []
+    metadata = []
+
+    async def fake_stream(prompt, model, request_id, logger, *args, **kwargs):
+        metadata.append(logger.trace.dashboard)
+        dispatched.append((model, logger.model, kwargs["reasoning_effort"]))
+        yield "data: [DONE]\n\n"
+
+    async def fake_call(prompt, model, logger, *args, **kwargs):
+        metadata.append(logger.trace.dashboard)
+        dispatched.append((model, logger.model, kwargs["reasoning_effort"]))
+        return ClaudeResponse()
+
+    with (
+        patch("agentbridge.server._codex_binary", return_value="/codex"),
+        patch("agentbridge.codex_catalog.load_catalog", return_value=catalog) as lookup,
+        patch("agentbridge.server.stream_codex_cli", fake_stream),
+        patch("agentbridge.server.call_codex_cli", fake_call),
+    ):
+        response = test_client.post("/api/v1/chat/completions", headers={
+            "X-AgentBridge-Project": "demo", "X-AgentBridge-Operation": "test",
+        }, json={
+            "model": "codex/latest-terra", "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium", "stream": stream, "store": False,
+        })
+    assert response.status_code == 200
+    assert metadata == [{"requested_model": "codex/latest-terra", "effort": "medium",
+                         "project": "demo", "operation": "test", "project_source": "explicit"}]
+    lookup.assert_awaited_once()
+    assert dispatched == [("codex/gpt-6.10-terra", "codex/gpt-6.10-terra", "medium")]
+
+
+@pytest.mark.parametrize("catalog, status", [([], 404), (OSError("unavailable"), 503)])
+def test_latest_codex_unavailable_never_substitutes_another_model(test_client, catalog, status):
+    with (
+        patch("agentbridge.server._codex_binary", return_value="/codex"),
+        patch("agentbridge.codex_catalog.load_catalog", side_effect=[catalog, catalog]) as load,
+        patch("agentbridge.server.call_codex_cli") as call,
+    ):
+        response = test_client.post("/api/v1/chat/completions", json={
+            "model": "codex/latest-terra", "messages": [{"role": "user", "content": "hi"}],
+        })
+    assert response.status_code == status
+    assert "error" in response.json()
+    assert load.await_count == (2 if status == 503 else 1)
+    call.assert_not_called()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_shared_caller_saved_attribution(test_client, tmp_path, monkeypatch, stream):
+    from agentbridge.attribution import template_fingerprint
+
+    system = "Stable system instructions for a document-processing tool. " * 5
+    monkeypatch.setenv("AGENTBRIDGE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "project-attribution.json").write_text(json.dumps({
+        "shared_callers": ["relay"],
+        "system_prefix_sha256": {"documents": [template_fingerprint(system)]},
+    }))
+    seen = []
+
+    async def fake_stream(prompt, model, request_id, logger, *args, **kwargs):
+        seen.append(logger.trace.dashboard["project"])
+        yield "data: [DONE]\n\n"
+
+    async def fake_call(prompt, model, logger, *args, **kwargs):
+        seen.append(logger.trace.dashboard["project"])
+        return ClaudeResponse()
+
+    client = TestClient(app, base_url="http://127.0.0.1:8082", client=("127.0.0.1", 5000))
+    with (
+        patch("agentbridge.server.stream_codex_cli", fake_stream),
+        patch("agentbridge.server.call_codex_cli", fake_call),
+    ):
+        for role, store in [("system", True), ("user", True), ("system", False)]:
+            response = client.post("/api/v1/chat/completions", headers={
+                "X-AgentBridge-Runvault-Project": "relay",
+            }, json={
+                "model": "codex/gpt-6.1-sol", "stream": stream, "store": store,
+                "messages": [
+                    {"role": role, "content": [{"type": "text", "text": system}]},
+                    {"role": "user", "content": "Sample"},
+                ],
+            })
+            assert response.status_code == 200
+    assert seen == ["documents", "relay", "relay"]
+    logs = [json.loads(p.read_bytes()) for p in (tmp_path / "session-logs").glob("*.json")]
+    assert sorted(log["dashboard"]["project"] for log in logs) == ["documents", "relay"]
+    assert {log["dashboard"]["project_source"] for log in logs} == {"system-template", "runvault"}

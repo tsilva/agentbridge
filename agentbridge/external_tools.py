@@ -19,6 +19,8 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
+from .attribution import project_metadata
+from .codex_catalog import resolve_latest
 from .dashboard import DashboardState
 from .models import ReasoningEffort, Tool, resolve_model_request
 from .tracing import Outcome, RequestTrace, failure_outcome
@@ -389,9 +391,14 @@ def create_agent_runs_router(binary_fn, semaphore_fn, dashboard: DashboardState)
 
     @router.post("/api/v1/agent/runs")
     async def create_run(request: AgentRunRequest, http_request: Request):
+        requested_model = request.model
+        request.model = await resolve_latest(request.model, binary_fn)
         run_id = "agentrun-" + uuid4().hex
         model = resolve_model_request(request.model).model or request.model
         trace = RequestTrace("invoke_agent", run_id, "codex", model, http_request)
+        trace.dashboard.update(await project_metadata(http_request))
+        if requested_model != request.model:
+            trace.dashboard["requested_model"] = requested_model
         dashboard.request_started(run_id, request.model, trace=trace)
         trace.advance("queue")
         outcome: Outcome = "completed"

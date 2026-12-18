@@ -200,6 +200,7 @@ class ModelInfo(BaseModel):
 class ModelList(BaseModel):
     object: str = "list"
     data: list[ModelInfo]
+    default_model: str = Field(default_factory=default_chat_model)
 
 
 # Error response models (OpenAI format)
@@ -219,7 +220,12 @@ class ErrorResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 # Simple names that map directly to Claude Code model identifiers
-CLAUDE_SIMPLE_NAMES: set[str] = {"opus", "sonnet", "haiku"}
+CLAUDE_SIMPLE_NAMES: set[str] = {"fable", "opus", "sonnet", "haiku"}
+CODEX_FAMILIES = ("astra", "sol", "terra", "luna")
+LATEST_ALIASES = {
+    "codex": {f"latest-{family}": family for family in CODEX_FAMILIES},
+    "claudecode": {f"latest-{family}": family for family in sorted(CLAUDE_SIMPLE_NAMES)},
+}
 
 # Backwards-compatible export used by tests and callers.
 SIMPLE_NAMES = CLAUDE_SIMPLE_NAMES
@@ -270,6 +276,15 @@ AVAILABLE_MODELS: list[dict[str, str]] = [
     {"slug": "openrouter/default", "name": "OpenRouter default", "owned_by": "openrouter"},
     *[
         {
+            "slug": f"{provider}/{alias}",
+            "name": f"Latest {family.capitalize()}",
+            "owned_by": "codex-cli" if provider == "codex" else "claude-code",
+        }
+        for provider, aliases in LATEST_ALIASES.items()
+        for alias, family in aliases.items()
+    ],
+    *[
+        {
             "slug": f"claudecode/{name}",
             "name": f"Claude {name.capitalize()}",
             "owned_by": "claude-code",
@@ -299,7 +314,7 @@ class UnsupportedModelError(ValueError):
         super().__init__(
             f"Unsupported model: '{model}'. "
             "Model IDs must start with a provider namespace. "
-            "Use claudecode/<opus|sonnet|haiku>, codex/<model>, "
+            "Use claudecode/<fable|opus|sonnet|haiku>, codex/<model>, "
             "or openrouter/<provider>/<model>."
         )
 
@@ -331,6 +346,15 @@ def resolve_model_request(model: str) -> ModelResolution:
 
     if provider_lower not in PROVIDER_NAMES or not provider_model:
         raise UnsupportedModelError(model)
+
+    if provider_lower in LATEST_ALIASES and provider_model_lower.startswith("latest-"):
+        family = LATEST_ALIASES[provider_lower].get(provider_model_lower)
+        if not family:
+            raise UnsupportedModelError(model)
+        if provider_lower == "claudecode":
+            return ModelResolution(provider="claudecode", model=family)
+        # Codex needs a live catalog lookup at dispatch, never during validation.
+        return ModelResolution(provider="codex", model=provider_model_lower)
 
     if provider_lower == "codex":
         return ModelResolution(provider="codex", model=provider_model)
@@ -364,7 +388,8 @@ def available_models() -> list[dict[str, str]]:
         resolution = resolve_model_request(slug)
         if not any(model["slug"] == slug for model in models):
             models.append({"slug": slug, "name": slug, "owned_by": resolution.provider})
-    return models
+    default = default_chat_model()
+    return sorted(models, key=lambda item: item["slug"] != default)
 
 
 def resolve_model(model: str) -> str:

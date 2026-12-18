@@ -30,7 +30,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
 
 from . import __version__
+from .attribution import project_metadata
 from .batch_runs import create_batch_runs_router
+from .codex_catalog import alias_targets, resolve_latest
 from .codex_limits import create_codex_limits_router
 from .config import (
     DEFAULT_POOL_SIZE,
@@ -71,7 +73,7 @@ from .models import (
     resolve_model,
     resolve_model_request,
 )
-from .pool import ClientPool
+from .pool import ClientPool, WorkerSlots
 from .tracing import Outcome, RequestTrace, create_trace_providers, failure_outcome
 
 load_user_env()
@@ -393,6 +395,17 @@ class SessionLogger:
         """Record a response chunk."""
         self.chunks.append(content)
 
+    def log_provider(self, provider: str, model: str | None, usage: dict | None) -> None:
+        if isinstance(model, str) and model:
+            self.trace.dashboard["resolved_model"] = f"{provider}/{model}"
+        if provider == "openrouter" and isinstance(usage, dict):
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                self.cached_input_tokens = details["cached_tokens"]
+            cost = usage.get("cost")
+            if type(cost) in (float, int) and 0 <= cost < float("inf"):
+                self.trace.dashboard["cost_usd"] = cost
+
     def log_finish(self, reason: str) -> None:
         """Record the finish reason."""
         self.finish_reason = reason
@@ -408,7 +421,8 @@ class SessionLogger:
         """Record token usage."""
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
-        self.cached_input_tokens = cached_input_tokens
+        if cached_input_tokens is not None:
+            self.cached_input_tokens = cached_input_tokens
 
     def log_error(
         self,
@@ -502,6 +516,9 @@ class SessionLogger:
             "pool_snapshot": self.pool_snapshot,
             "attachments": [],
         }
+
+        if self.trace.dashboard:
+            data["dashboard"] = dict(self.trace.dashboard)
 
         def _do_write() -> None:
             try:
@@ -697,7 +714,7 @@ async def lifespan(app: FastAPI):
     app.state.openrouter_transport = transport
     _pool_size = int(os.environ.get("POOL_SIZE", DEFAULT_POOL_SIZE))
     _pool_lock = asyncio.Lock()
-    codex_semaphore = asyncio.Semaphore(_pool_size)
+    codex_semaphore = WorkerSlots(_pool_size)
     app.state.trace_providers = create_trace_providers()
 
     parent_watch_task: asyncio.Task | None = None
@@ -739,6 +756,7 @@ app.include_router(
 app.include_router(
     create_batch_runs_router(
         lambda: _codex_binary(), lambda: _get_codex_semaphore(), lambda: _pool_size,
+        dashboard_state,
     )
 )
 
@@ -747,6 +765,14 @@ app.include_router(create_codex_limits_router(lambda: _codex_binary()))
 app.include_router(
     create_dashboard_router(
         dashboard_state,
+        alias_targets_fn=lambda: alias_targets(_codex_binary),
+        retention=MAX_LOG_FILES,
+        capacity_fn=lambda: {
+            "size": _pool_size,
+            "claude": pool.status()["in_use"] if pool else 0,
+            "codex": getattr(codex_semaphore, "busy", 0),
+            "queued": (pool.queued if pool else 0) + getattr(codex_semaphore, "queued", 0),
+        },
         pool_status_fn=lambda: (
             pool.status()
             if pool
@@ -1105,7 +1131,7 @@ def _get_codex_semaphore() -> asyncio.Semaphore:
     """Return the process limit semaphore, creating it for tests without lifespan."""
     global codex_semaphore
     if codex_semaphore is None:
-        codex_semaphore = asyncio.Semaphore(_pool_size)
+        codex_semaphore = WorkerSlots(_pool_size)
     return codex_semaphore
 
 
@@ -1969,6 +1995,7 @@ async def call_openrouter_api(
         response.tool_calls = message.tool_calls or []
         if response.text:
             session_logger.log_chunk(response.text)
+        session_logger.log_provider("openrouter", data.get("model"), data.get("usage"))
         usage = _usage_from_openrouter(data)
         if usage:
             response.usage = {
@@ -2101,6 +2128,7 @@ async def stream_openrouter_api(
             chunk["created"] = created
             chunk.setdefault("object", "chat.completion.chunk")
 
+            session_logger.log_provider("openrouter", chunk.get("model"), chunk.get("usage"))
             usage = _usage_from_openrouter(chunk)
             if usage:
                 session_logger.log_usage(
@@ -2206,6 +2234,7 @@ async def call_claude_sdk(
             await send_query(client, effective_prompt, session_id=request_id)
             async for msg in client.receive_response():
                 if isinstance(msg, AssistantMessage):
+                    session_logger.log_provider("claudecode", getattr(msg, "model", None), None)
                     for block in msg.content:
                         if isinstance(block, TextBlock):
                             response.text += block.text
@@ -2357,6 +2386,7 @@ async def stream_claude_sdk(
                 await send_query(client, effective_prompt, session_id=request_id)
                 async for msg in client.receive_response():
                     if isinstance(msg, AssistantMessage):
+                        session_logger.log_provider("claudecode", getattr(msg, "model", None), None)
                         for block in msg.content:
                             if isinstance(block, TextBlock):
                                 session_logger.log_chunk(block.text)
@@ -2790,7 +2820,8 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     When the model decides to use tools, the response will include `tool_calls`
     with `finish_reason="tool_calls"`.
     """
-    # Validate model early to fail fast (UnsupportedModelError handled by exception handler)
+    requested_model = request.model
+    request.model = await resolve_latest(request.model, _codex_binary)
     model_resolution = resolve_model_request(request.model)
     codex_reasoning_effort = _resolve_codex_reasoning_effort(request, model_resolution)
     codex_output_schema = (
@@ -2810,6 +2841,22 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
         "chat", request_id, model_resolution.provider, model_resolution.model or request.model,
         http_request, stream=request.stream, export=request.store is not False,
     )
+    # Match only a leading system template on persistent chats. Never use user text,
+    # attachments or the inputs of private requests as a project identifier.
+    first = request.messages[0]
+    system = ""
+    if request.store is not False and first.role == "system":
+        if isinstance(first.content, str):
+            system = first.content
+        elif first.content and first.content[0].type == "text":
+            system = first.content[0].text
+    trace.dashboard.update(await project_metadata(http_request, system=system))
+    if requested_model != request.model:
+        trace.dashboard["requested_model"] = requested_model
+    if codex_reasoning_effort or request.reasoning_effort:
+        trace.dashboard["effort"] = codex_reasoning_effort or request.reasoning_effort
+    if request.tools or request.response_format or request.model_extra:
+        trace.dashboard["partial"] = True
     prompt = format_messages(request.messages)
     session_logger = SessionLogger(
         request_id,
@@ -2971,14 +3018,19 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
 
 
 @app.post("/api/v1/images")
-async def generate_image(request: ImageGenerationRequest):
+async def generate_image(request: ImageGenerationRequest, http_request: Request = None):
     """Generate images through the explicitly selected AgentBridge provider."""
+    requested_model = request.model
+    request.model = await resolve_latest(request.model, _codex_binary)
     request_id = f"img-{uuid4().hex[:12]}"
     resolution = resolve_model_request(request.model)
     if resolution.provider == "openrouter":
         payload = request.model_dump(exclude_none=True)
         payload["model"] = resolution.model
-        return JSONResponse(await _openrouter_http_request("POST", "images", payload))
+        async with dashboard_state.live_request(
+            http_request, request.model, "Image", request_id=request_id,
+        ):
+            return JSONResponse(await _openrouter_http_request("POST", "images", payload))
     if resolution.provider != "codex":
         raise BridgeHTTPException(
             status_code=400,
@@ -3008,12 +3060,10 @@ async def generate_image(request: ImageGenerationRequest):
             request_id=request_id,
         ) from exc
 
-    dashboard_state.request_started(
-        request_id,
-        request.model,
-        messages=[{"role": "user", "content": "[image generation request]"}],
-    )
-    try:
+    async with dashboard_state.live_request(
+        http_request, request.model, "Image", request_id=request_id,
+        requested_model=requested_model,
+    ):
         image_data, raw_usage = await _call_codex_image(
             model=request.model,
             prompt=request.prompt,
@@ -3021,11 +3071,6 @@ async def generate_image(request: ImageGenerationRequest):
             source_data=source_data,
             request_id=request_id,
         )
-    except BaseException as exc:
-        dashboard_state.request_errored(request_id, type(exc).__name__)
-        raise
-    else:
-        dashboard_state.request_completed(request_id)
     usage = ClaudeResponse()
     usage.usage = raw_usage
     return ImageGenerationResponse(
@@ -3038,14 +3083,15 @@ async def generate_image(request: ImageGenerationRequest):
 
 
 @app.post("/api/v1/embeddings")
-async def embeddings(request: EmbeddingRequest):
+async def embeddings(request: EmbeddingRequest, http_request: Request = None):
     """Forward embeddings through AgentBridge's configured OpenRouter account."""
     payload = request.model_dump(exclude_none=True)
     resolution = resolve_model_request(payload["model"])
     if resolution.provider != "openrouter":
         raise HTTPException(400, "Embeddings require an openrouter/* model")
     payload["model"] = resolution.model
-    return JSONResponse(await _openrouter_http_request("POST", "embeddings", payload))
+    async with dashboard_state.live_request(http_request, request.model, "Embedding"):
+        return JSONResponse(await _openrouter_http_request("POST", "embeddings", payload))
 
 
 @app.get("/api/v1/openrouter/{path:path}")

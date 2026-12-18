@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from contextlib import suppress
 
 from fastapi import APIRouter, HTTPException
 
+from .codex_catalog import catalog_model, load_catalog
 from .external_tools import isolated_app_server
 from .models import resolve_model_request
 
@@ -48,25 +47,6 @@ def effective_limits(entry: dict, config: dict) -> dict:
     }
 
 
-async def load_catalog(binary: str, directory: str) -> list[dict]:
-    process = await asyncio.create_subprocess_exec(
-        binary, "debug", "models",
-        cwd=directory,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    try:
-        stdout, _ = await process.communicate()
-        if process.returncode != 0:
-            raise RuntimeError("Codex model catalog command failed")
-        return json.loads(stdout)["models"]
-    finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.wait()
-
-
 def create_codex_limits_router(binary_fn) -> APIRouter:
     router = APIRouter()
     lookup = asyncio.Lock()
@@ -83,12 +63,13 @@ def create_codex_limits_router(binary_fn) -> APIRouter:
                     binary, client_name="agentbridge_model_limits",
                 ) as (rpc, directory, _):
                     entries = await load_catalog(binary, directory)
-                    entry = next(
-                        (item for item in entries if item["slug"] == resolution.model), None,
-                    )
+                    entry = catalog_model(resolution.model, entries)
                     if entry is None:
                         raise HTTPException(404, "Codex catalog does not advertise this model")
-                    return {"model": model, **effective_limits(entry, rpc.config)}
+                    result = {"model": model, **effective_limits(entry, rpc.config)}
+                    if entry["slug"] != resolution.model:
+                        result["resolved_model"] = "codex/" + entry["slug"]
+                    return result
         except (OSError, RuntimeError, TimeoutError, KeyError, ValueError) as exc:
             raise HTTPException(503, "Codex model context metadata is unavailable") from exc
 

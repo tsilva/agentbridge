@@ -15,6 +15,7 @@ from agentbridge.batch_runs import (
     run_batches,
     run_turn,
 )
+from agentbridge.dashboard import DashboardState
 
 
 def batch_request(**overrides):
@@ -212,6 +213,8 @@ async def test_refuses_disk_store_before_creating_a_parent():
 async def test_client_disconnect_cancels_run_and_releases_worker():
     started = asyncio.Event()
     stopped = asyncio.Event()
+    state = DashboardState()
+    seen = []
     semaphore = asyncio.Semaphore(1)
 
     async def run(_request, _binary):
@@ -223,14 +226,23 @@ async def test_client_disconnect_cancels_run_and_releases_worker():
 
     async def disconnect():
         await started.wait()
+        seen.extend(state.get_active_requests())
         return {"type": "http.disconnect"}
 
-    router = create_batch_runs_router(lambda: "/codex", lambda: semaphore)
-    request = Request({"type": "http"}, receive=disconnect)
+    router = create_batch_runs_router(lambda: "/codex", lambda: semaphore, dashboard=state)
+    request = Request(
+        {"type": "http", "headers": [(b"x-agentbridge-project", b"sample")]}, receive=disconnect
+    )
     with patch("agentbridge.batch_runs.run_batches", run), pytest.raises(HTTPException) as error:
         await router.routes[0].endpoint(batch_request(), request)
     assert error.value.status_code == 499
     assert stopped.is_set()
+    [row] = seen
+    assert row["dashboard"] == {
+        "project": "sample", "project_source": "explicit", "operation": "Batch",
+    }
+    assert not row["has_log"] and not row["messages"]
+    assert not state.get_active_requests() and not state.recent_runs
     assert not semaphore.locked()
 
 

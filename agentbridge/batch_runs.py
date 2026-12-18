@@ -13,6 +13,8 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .codex_catalog import resolve_latest
+from .dashboard import DashboardState
 from .external_tools import AppServer, isolated_app_server
 from .models import ReasoningEffort, resolve_model_request
 
@@ -277,7 +279,10 @@ async def reserve_workers(semaphore, admission, count):
             semaphore.release()
 
 
-def create_batch_runs_router(binary_fn, semaphore_fn, capacity_fn=lambda: 1) -> APIRouter:
+def create_batch_runs_router(
+    binary_fn, semaphore_fn, capacity_fn=lambda: 1, dashboard: DashboardState | None = None,
+) -> APIRouter:
+    state = dashboard or DashboardState()
     router = APIRouter()
     admission = asyncio.Lock()
 
@@ -287,8 +292,16 @@ def create_batch_runs_router(binary_fn, semaphore_fn, capacity_fn=lambda: 1) -> 
         if slots > capacity_fn():
             raise HTTPException(400, "Requested parallelism exceeds configured Codex workers")
 
+        requested_model = request.model
+        request.model = await resolve_latest(request.model, binary_fn)
+
         async def run_with_slot():
-            async with reserve_workers(semaphore_fn(), admission, slots):
+            async with (
+                state.live_request(
+                    http_request, request.model, "Batch", requested_model=requested_model,
+                ),
+                reserve_workers(semaphore_fn(), admission, slots),
+            ):
                 return await run_batches(request, binary_fn())
 
         job = asyncio.create_task(run_with_slot())
