@@ -68,10 +68,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: tsilva/.github/.github/actions/setup-python-uv@e71116ed5867caa6f424a642af8f25838f486767
         with:
-          enable-cache: true
+          uv-only: "true"
+          enable-cache: "true"
           cache-dependency-glob: "uv.lock"
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -158,10 +158,10 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "tag_exists=${tag_exists}" >> "$GITHUB_OUTPUT"
           echo "Version ${version} maps to ${tag}; tag_exists=${tag_exists}"
-      - name: Setup uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: tsilva/.github/.github/actions/setup-python-uv@e71116ed5867caa6f424a642af8f25838f486767
         with:
-          enable-cache: true
+          uv-only: "true"
+          enable-cache: "true"
           cache-dependency-glob: "uv.lock"
       - name: Install Python 3.12
         run: uv python install 3.12
@@ -201,10 +201,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: tsilva/.github/.github/actions/setup-python-uv@e71116ed5867caa6f424a642af8f25838f486767
         with:
-          enable-cache: true
+          uv-only: "true"
+          enable-cache: "true"
           cache-dependency-glob: "uv.lock"
       - name: Install Python 3.12
         run: uv python install 3.12
