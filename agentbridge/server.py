@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import io
 import json
 import logging
 import os
@@ -24,10 +23,10 @@ from uuid import uuid4
 
 import anyio
 import httpx
+import pyvips
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from PIL import Image, UnidentifiedImageError
 
 from . import __version__
 from .attribution import project_metadata
@@ -230,21 +229,23 @@ def _validate_raster_bytes(
     """Validate a bounded raster and return its media type and dimensions."""
     if not data or len(data) > max_bytes:
         raise ValueError("Image payload exceeds the configured size limit")
+    # Select a specific raster loader. Never auto-detect documents or vector formats.
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        media_type, loader = "image/png", pyvips.Image.pngload_buffer
+    elif data.startswith(b"\xff\xd8\xff"):
+        media_type, loader = "image/jpeg", pyvips.Image.jpegload_buffer
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        media_type, loader = "image/webp", pyvips.Image.webpload_buffer
+    else:
+        raise ValueError("Unsupported raster image format")
     try:
-        with Image.open(io.BytesIO(data)) as opened:
-            image_format = str(opened.format or "").upper()
-            media_type = {
-                "PNG": "image/png",
-                "JPEG": "image/jpeg",
-                "WEBP": "image/webp",
-            }.get(image_format)
-            if media_type is None:
-                raise ValueError("Unsupported raster image format")
-            width, height = opened.size
-            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
-                raise ValueError("Image dimensions exceed the configured pixel limit")
-            opened.verify()
-    except (Image.DecompressionBombError, UnidentifiedImageError, OSError) as exc:
+        image = loader(data, access="sequential", fail_on="warning")
+        width, height = image.width, image.height
+        if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+            raise ValueError("Image dimensions exceed the configured pixel limit")
+        # libvips is lazy. Force a complete sequential read only after the size check.
+        image.avg()
+    except pyvips.Error as exc:
         raise ValueError("Invalid raster image payload") from exc
     if expected_media_type is not None and expected_media_type != media_type:
         raise ValueError("Image media type does not match its encoded content")

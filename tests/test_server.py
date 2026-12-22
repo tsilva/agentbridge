@@ -8,7 +8,6 @@ Usage:
 """
 
 import base64
-import io
 import json
 import os
 import signal
@@ -18,8 +17,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import pyvips
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from agentbridge import __version__
 from agentbridge.models import (
@@ -83,9 +82,33 @@ def test_stream_error_event_uses_openai_error_shape():
 
 
 def _png_bytes() -> bytes:
-    output = io.BytesIO()
-    Image.new("RGB", (8, 10), "white").save(output, format="PNG")
-    return output.getvalue()
+    return pyvips.Image.black(8, 10, bands=3).invert().pngsave_buffer()
+
+
+@pytest.mark.parametrize("kind", ["png", "jpeg", "webp"])
+def test_raster_validation(kind, monkeypatch):
+    from agentbridge import server
+
+    raw = pyvips.Image.black(9, 7, bands=3).write_to_buffer("." + kind)
+    validate = server._validate_raster_bytes
+    assert validate(raw, max_bytes=len(raw)) == ("image/" + kind, 9, 7)
+    with pytest.raises(ValueError, match="media type"):
+        validate(raw, max_bytes=len(raw), expected_media_type="image/gif")
+    with pytest.raises(ValueError, match="size limit"):
+        validate(raw, max_bytes=len(raw) - 1)
+    with pytest.raises(ValueError):
+        validate(raw[:14], max_bytes=len(raw))
+    monkeypatch.setattr(server, "MAX_IMAGE_PIXELS", 62)
+    with pytest.raises(ValueError, match="pixel limit"):
+        validate(raw, max_bytes=len(raw))
+
+
+@pytest.mark.parametrize("raw", [b"<svg/>", b"%PDF-1.6", b"GIF89a", b"RIFF1234WAVE"])
+def test_raster_rejects_other_formats(raw):
+    from agentbridge.server import _validate_raster_bytes
+
+    with pytest.raises(ValueError, match="Unsupported"):
+        _validate_raster_bytes(raw, max_bytes=100)
 
 
 class TestFormatMessages:

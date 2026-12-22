@@ -6,14 +6,14 @@ Usage:
 """
 
 import asyncio
-import io
 import json
 import os
+import struct
 
 import pytest
+import pyvips
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from agentbridge.dashboard import (
     DashboardState,
@@ -442,10 +442,18 @@ class TestDashboardPage:
         assert vector_favicon.status_code == 200
         assert vector_favicon.headers["content-type"].startswith("image/svg+xml")
         assert b"AgentBridge" not in vector_favicon.content
-        with Image.open(io.BytesIO(root_favicon.content)) as icon:
-            assert icon.ico.sizes() == {(16, 16), (32, 32), (48, 48)}
-        with Image.open(io.BytesIO(favicon_32.content)) as icon:
-            assert icon.size == (32, 32)
+        ico = root_favicon.content
+        assert struct.unpack_from("<HHH", ico) == (0, 1, 3)
+        sizes = set()
+        for index in range(3):
+            width, height, _, _, _, _, length, offset = struct.unpack_from(
+                "<BBBBHHII", ico, 6 + 16 * index
+            )
+            assert length > 0 and 54 <= offset <= len(ico) - length
+            sizes.add((width, height))
+        assert sizes == {(16, 16), (32, 32), (48, 48)}
+        icon = pyvips.Image.pngload_buffer(favicon_32.content)
+        assert (icon.width, icon.height) == (32, 32)
         assert manifest.status_code == 200
         assert manifest.json()["theme_color"] == "#00483D"
         assert root_manifest.json() == manifest.json()
