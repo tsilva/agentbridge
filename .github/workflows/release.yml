@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: tsilva/.github/.github/actions/setup-python-uv@e71116ed5867caa6f424a642af8f25838f486767
+      - uses: tsilva/.github/.github/actions/setup-python-uv@1f0d2cb9dfc3910f73a2607d6ccdfaf5d2f6839a
         with:
           uv-only: "true"
           enable-cache: "true"
@@ -158,7 +158,7 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "tag_exists=${tag_exists}" >> "$GITHUB_OUTPUT"
           echo "Version ${version} maps to ${tag}; tag_exists=${tag_exists}"
-      - uses: tsilva/.github/.github/actions/setup-python-uv@e71116ed5867caa6f424a642af8f25838f486767
+      - uses: tsilva/.github/.github/actions/setup-python-uv@1f0d2cb9dfc3910f73a2607d6ccdfaf5d2f6839a
         with:
           uv-only: "true"
           enable-cache: "true"
@@ -201,7 +201,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: tsilva/.github/.github/actions/setup-python-uv@e71116ed5867caa6f424a642af8f25838f486767
+      - uses: tsilva/.github/.github/actions/setup-python-uv@1f0d2cb9dfc3910f73a2607d6ccdfaf5d2f6839a
         with:
           uv-only: "true"
           enable-cache: "true"
