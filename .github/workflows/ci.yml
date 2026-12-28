@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: tsilva/.github/.github/actions/setup-python-uv@c73183789a39ae9cb2543ae5c3059c8cbe64121a
+        uses: tsilva/.github/.github/actions/setup-python-uv@2847031508ac85758de6089ba3f90c90989c29b7
         with:
           uv-only: 'true'
           cache-dependency-glob: "uv.lock"
